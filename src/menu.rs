@@ -1,0 +1,546 @@
+//! Interactive in-game menu (`m.mod_menu(handler)`) for Universal Wheel & Pedals.
+//!
+//! All titles and labels are kept concise and ASCII-safe so they fit cleanly in GTA VI's Scaleform
+//! menu without clipping or wrapping.
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::{Game, Result};
+
+use crate::devices::{self, InputDevice};
+use crate::mapping::{
+    AxisRole, ButtonRole, Config, LearnKind, LearnResult, LearnSession, STEER_LOCK_OPTIONS,
+};
+use crate::{hid, save_config, worker};
+
+const PAGE_MAIN: u32 = 1;
+const PAGE_AXES: u32 = 2;
+const PAGE_BUTTONS: u32 = 3;
+const PAGE_TUNING: u32 = 4;
+const PAGE_DEVICES: u32 = 5;
+
+pub struct WheelState {
+    pub cfg: Config,
+    pub learn: Option<LearnSession>,
+    pub last_refresh_ms: u64,
+    pub hooks_note: String,
+}
+
+impl WheelState {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            learn: None,
+            last_refresh_ms: 0,
+            hooks_note: String::from("standby"),
+        }
+    }
+}
+
+pub struct WheelMenu {
+    state: Rc<RefCell<WheelState>>,
+}
+
+impl WheelMenu {
+    pub fn new(state: Rc<RefCell<WheelState>>) -> Self {
+        Self { state }
+    }
+
+    fn main_rows(st: &WheelState, devs: &[InputDevice]) -> Vec<Row> {
+        let dev_summary = devices::summary_line(devs);
+        let bound_axes = st.cfg.axes.iter().filter(|a| a.is_some()).count();
+        let bound_btns = st.cfg.buttons.iter().filter(|b| b.is_some()).count();
+        let enabled_desc = if st.cfg.enabled && !st.cfg.has_any_binding() {
+            "On, but no axes bound yet. Open Bind Axes to map your wheel & pedals."
+        } else if st.cfg.enabled {
+            "Active while driving land vehicles & boats. Yields on foot, in aircraft & in menus."
+        } else {
+            "Off. Turn on (or bind Steering) to drive with USB wheels & pedals."
+        };
+        vec![
+            Row::toggle("Wheel & Pedals", st.cfg.enabled).description(enabled_desc),
+            Row::action("Active Devices").detail(dev_summary).description(format!(
+                "Bound: {bound_axes}/5 axes, {bound_btns}/7 buttons | Hooks: {} | Enter: rescan USB",
+                st.hooks_note
+            )),
+            Row::submenu("Bind Axes (Move to Bind)")
+                .description("Map Steering, Throttle, Brake, Clutch & Handbrake across any USB device"),
+            Row::submenu("Bind Buttons (Press to Bind)")
+                .description("Map Shift Up/Down paddles, Handbrake, Horn, Look Behind, Camera & Headlights"),
+            Row::submenu("Tuning & Calibration")
+                .description("Steering lock, sensitivity, deadzones, linearity, invert, Brake-to-Rev & MT preset"),
+            Row::submenu("Detected Devices & Live Axes")
+                .description("Inspect all connected USB wheels/pedals, live values & dump diagnostic log"),
+        ]
+    }
+
+    fn axes_rows(st: &WheelState) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for role in AxisRole::ALL {
+            let learning_this = matches!(
+                &st.learn,
+                Some(LearnSession { kind: LearnKind::Axis { role: r, .. }, .. }) if *r == role
+            );
+            let val = if learning_this {
+                String::from(role.prompt())
+            } else if let Some(b) = &st.cfg.axes[role as usize] {
+                let inv = if b.auto_invert { " [inv]" } else { "" };
+                format!("{}{inv}", b.short_label())
+            } else {
+                String::from("Unbound")
+            };
+            let desc = if learning_this {
+                String::from("Move the wheel or press the pedal fully now (Press Enter again to cancel)")
+            } else {
+                format!(
+                    "Enter: move axis on any USB device to bind {} (auto-calibrates pedals & invert)",
+                    role.label()
+                )
+            };
+            rows.push(Row::action(role.label()).detail(val).description(desc));
+        }
+        rows.push(
+            Row::action("Clear All Axis Bindings")
+                .description("Unbind Steering, Throttle, Brake, Clutch and Handbrake axes"),
+        );
+        rows
+    }
+
+    fn buttons_rows(st: &WheelState) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for role in ButtonRole::ALL {
+            let learning_this = matches!(
+                &st.learn,
+                Some(LearnSession { kind: LearnKind::Button { role: r, .. }, .. }) if *r == role
+            );
+            let val = if learning_this {
+                String::from("Press any wheel button...")
+            } else if let Some(b) = &st.cfg.buttons[role as usize] {
+                b.short_label()
+            } else {
+                String::from("Unbound")
+            };
+            let desc = if learning_this {
+                String::from("Press any button or paddle on any connected USB device (Enter to cancel)")
+            } else {
+                format!("Enter: press any USB button to bind {}", role.label())
+            };
+            rows.push(Row::action(role.label()).detail(val).description(desc));
+        }
+        rows.push(
+            Row::action("Clear All Button Bindings")
+                .description("Unbind all 7 wheel/shifter/button-box buttons"),
+        );
+        rows
+    }
+
+    fn tuning_rows(cfg: &Config) -> Vec<Row> {
+        let lin_whole = cfg.steer_linearity_tenths / 10;
+        let lin_frac = cfg.steer_linearity_tenths % 10;
+        vec![
+            Row::action("Steering Lock")
+                .detail(format!("{} deg", cfg.steer_lock_deg))
+                .description("Enter: cycle 180/270/360/540/720/900 deg (360 deg feels great on 900 deg Moza)"),
+            Row::action("Steer Sensitivity")
+                .detail(format!("{}%", cfg.steer_sens_pct))
+                .description("Enter: cycle 50%..400% fine steering gain multiplier (100% default)"),
+            Row::action("Steering Deadzone")
+                .detail(format!("{}%", cfg.steer_deadzone_pct))
+                .description("Enter: cycle 0%..15% center deadzone on steering axis"),
+            Row::action("Steering Linearity")
+                .detail(format!("{lin_whole}.{lin_frac}"))
+                .description("Enter: cycle 1.0 (linear) to 2.5 (soft center; 1.3 recommended)"),
+            Row::toggle("Steering Invert", cfg.steer_invert)
+                .description("Flip left/right steering direction"),
+            Row::toggle("Throttle Invert", cfg.throttle_invert)
+                .description("Flip gas pedal direction (extra toggle on top of auto-detected invert)"),
+            Row::action("Throttle Deadzone")
+                .detail(format!("{}%", cfg.throttle_deadzone_pct))
+                .description("Enter: cycle 0%..20% resting deadzone for gas pedal"),
+            Row::toggle("Brake Invert", cfg.brake_invert)
+                .description("Flip brake pedal direction (extra toggle on top of auto-detected invert)"),
+            Row::action("Brake Deadzone")
+                .detail(format!("{}%", cfg.brake_deadzone_pct))
+                .description("Enter: cycle 0%..20% resting deadzone / load-cell pre-load for brake"),
+            Row::toggle("Combined Pedals", cfg.combined_pedals)
+                .description("For older single-axis wheels where Gas (+) and Brake (-) share one axis"),
+            Row::toggle("Brake-to-Reverse", cfg.brake_to_reverse)
+                .description("On: normal GTA brake-then-reverse. Off: brake stops without auto-reverse"),
+            Row::action("MT Paddle Preset")
+                .detail(cfg.mt_shift_preset.label())
+                .description("Enter: cycle Manual Transmission paddle preset (LB/RB, B/X, D-Pad U/D)"),
+            Row::action("Re-Calibrate Resting Centers")
+                .description("Take feet off pedals, center wheel & press Enter to capture neutral resting values"),
+        ]
+    }
+
+    fn devices_rows(devs: &[InputDevice]) -> Vec<Row> {
+        let out = worker::latest_outputs();
+        let fmt_opt = |v: Option<f32>| match v {
+            Some(x) => format!("{:.0}%", x * 100.0),
+            None => String::from("--"),
+        };
+        let mut rows = vec![Row::action("Live Driving Out")
+            .detail(format!(
+                "S:{} T:{} B:{} C:{}",
+                fmt_opt(out.steer),
+                fmt_opt(out.throttle),
+                fmt_opt(out.brake),
+                fmt_opt(out.clutch),
+            ))
+            .description("Live normalized Steering (-100..+100%), Throttle, Brake & Clutch outputs")];
+
+        if devs.is_empty() {
+            rows.push(
+                Row::action("No USB Controllers Found")
+                    .description("Plug in your wheel/pedals and select Rescan USB Devices below"),
+            );
+        } else {
+            for d in devs {
+                rows.push(
+                    Row::action(format!("{} [{}]", d.short_name(), d.backend.tag()))
+                        .detail(format!("{} ({}ax/{}btn)", d.key.vid_pid_hex(), d.axes.len(), d.button_count))
+                        .description(format!("{} | reports={} | pressed={:?}", d.name, d.reports, d.pressed)),
+                );
+                let ax_line: Vec<String> = d
+                    .axes
+                    .iter()
+                    .take(6)
+                    .map(|a| {
+                        if a.seen {
+                            format!("{}{:+}", a.name, a.percent())
+                        } else {
+                            format!("{}--", a.name)
+                        }
+                    })
+                    .collect();
+                rows.push(
+                    Row::action(format!("  Axes ({})", d.key.vid_pid_hex()))
+                        .detail(if ax_line.is_empty() { String::from("none") } else { ax_line.join(" ") })
+                        .description("Live raw axis percentages (-100..+100%) on this USB device"),
+                );
+            }
+        }
+
+        rows.push(
+            Row::action("Rescan USB Devices")
+                .description("Refresh HID & winmm device lists after plugging in wheels or pedals"),
+        );
+        rows.push(
+            Row::action("Log Full Device & Axis Snapshot")
+                .description("Write VID/PID, HID usage pages & raw min/max/values to viper_universal_wheel.log"),
+        );
+        rows
+    }
+
+    fn refresh_current_page(&self, menu: &mut Menu) {
+        let devs = worker::latest_devices();
+        let st = self.state.borrow();
+        let Some(page) = menu.page_mut() else { return };
+        match page.id {
+            PAGE_MAIN => page.set_rows(Self::main_rows(&st, &devs)),
+            PAGE_AXES => page.set_rows(Self::axes_rows(&st)),
+            PAGE_BUTTONS => page.set_rows(Self::buttons_rows(&st)),
+            PAGE_TUNING => page.set_rows(Self::tuning_rows(&st.cfg)),
+            PAGE_DEVICES => page.set_rows(Self::devices_rows(&devs)),
+            _ => {}
+        }
+    }
+}
+
+impl MenuHandler for WheelMenu {
+    fn open(&mut self, _g: &Game<'_>) -> Result<Page> {
+        worker::ensure_started();
+        let devs = worker::latest_devices();
+        let st = self.state.borrow();
+        Ok(Page::new(PAGE_MAIN, "Universal Wheel", Self::main_rows(&st, &devs)))
+    }
+
+    fn closed(&mut self, _g: &Game<'_>) {
+        self.state.borrow_mut().learn = None;
+    }
+
+    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        let now = g.now_ms();
+        let devs = worker::latest_devices();
+
+        let result = {
+            let mut st = self.state.borrow_mut();
+            st.learn.as_mut().map(|l| l.step(&devs, now))
+        };
+        if let Some(res) = result {
+            match res {
+                LearnResult::Pending => {}
+                LearnResult::BoundAxis(role, bind) => {
+                    let mut st = self.state.borrow_mut();
+                    st.learn = None;
+                    st.cfg.axes[role as usize] = Some(bind);
+                    if role == AxisRole::Steering && !st.cfg.enabled {
+                        st.cfg.enabled = true;
+                    }
+                    let cfg_copy = st.cfg.clone();
+                    drop(st);
+                    save_config(g, &cfg_copy);
+                    worker::publish_config(&cfg_copy);
+                    let inv_note = if bind.auto_invert { " (auto-inverted)" } else { "" };
+                    let _ = g.notify(&format!("Bound {}: {}{inv_note}", role.label(), bind.short_label()));
+                    self.refresh_current_page(menu);
+                    return;
+                }
+                LearnResult::BoundButton(role, bind) => {
+                    let mut st = self.state.borrow_mut();
+                    st.learn = None;
+                    st.cfg.buttons[role as usize] = Some(bind);
+                    let cfg_copy = st.cfg.clone();
+                    drop(st);
+                    save_config(g, &cfg_copy);
+                    worker::publish_config(&cfg_copy);
+                    let _ = g.notify(&format!("Bound {}: {}", role.label(), bind.short_label()));
+                    self.refresh_current_page(menu);
+                    return;
+                }
+                LearnResult::TimedOut => {
+                    self.state.borrow_mut().learn = None;
+                    let _ = g.notify("Binding timed out (no input detected).");
+                    self.refresh_current_page(menu);
+                    return;
+                }
+            }
+        }
+
+        let should_refresh = {
+            let mut st = self.state.borrow_mut();
+            if now.saturating_sub(st.last_refresh_ms) >= 150 {
+                st.last_refresh_ms = now;
+                true
+            } else {
+                false
+            }
+        };
+        if should_refresh {
+            let pid = menu.page().map(|p| p.id).unwrap_or(0);
+            if matches!(pid, PAGE_MAIN | PAGE_AXES | PAGE_BUTTONS | PAGE_DEVICES) {
+                self.refresh_current_page(menu);
+            }
+        }
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        let now = g.now_ms();
+        match event {
+            Event::Selected { page, row } => match (page, row) {
+                (PAGE_MAIN, 1) => {
+                    worker::request_rescan();
+                    let _ = g.notify("Rescanning USB wheels & pedals...");
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MAIN, 2) => {
+                    let st = self.state.borrow();
+                    menu.push(Page::new(PAGE_AXES, "Bind Axes", Self::axes_rows(&st)));
+                }
+                (PAGE_MAIN, 3) => {
+                    let st = self.state.borrow();
+                    menu.push(Page::new(PAGE_BUTTONS, "Bind Buttons", Self::buttons_rows(&st)));
+                }
+                (PAGE_MAIN, 4) => {
+                    let st = self.state.borrow();
+                    menu.push(Page::new(PAGE_TUNING, "Tuning & Calib", Self::tuning_rows(&st.cfg)));
+                }
+                (PAGE_MAIN, 5) => {
+                    let devs = worker::latest_devices();
+                    menu.push(Page::new(PAGE_DEVICES, "USB Devices", Self::devices_rows(&devs)));
+                }
+                (PAGE_AXES, r) if r < AxisRole::ALL.len() => {
+                    let role = AxisRole::ALL[r];
+                    let devs = worker::latest_devices();
+                    let mut st = self.state.borrow_mut();
+                    let already = matches!(
+                        &st.learn,
+                        Some(LearnSession { kind: LearnKind::Axis { role: cur, .. }, .. }) if *cur == role
+                    );
+                    if already {
+                        st.learn = None;
+                        drop(st);
+                        let _ = g.notify("Axis binding cancelled.");
+                    } else {
+                        st.learn = Some(LearnSession::start_axis(role, &devs, now));
+                        drop(st);
+                        let _ = g.notify(role.prompt());
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_AXES, r) if r == AxisRole::ALL.len() => {
+                    let cfg_copy = {
+                        let mut st = self.state.borrow_mut();
+                        st.learn = None;
+                        st.cfg.axes = [None; 5];
+                        st.cfg.clone()
+                    };
+                    save_config(g, &cfg_copy);
+                    worker::publish_config(&cfg_copy);
+                    let _ = g.notify("Cleared all axis bindings.");
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_BUTTONS, r) if r < ButtonRole::ALL.len() => {
+                    let role = ButtonRole::ALL[r];
+                    let devs = worker::latest_devices();
+                    let mut st = self.state.borrow_mut();
+                    let already = matches!(
+                        &st.learn,
+                        Some(LearnSession { kind: LearnKind::Button { role: cur, .. }, .. }) if *cur == role
+                    );
+                    if already {
+                        st.learn = None;
+                        drop(st);
+                        let _ = g.notify("Button binding cancelled.");
+                    } else {
+                        st.learn = Some(LearnSession::start_button(role, &devs, now));
+                        drop(st);
+                        let _ = g.notify(&format!("Press a button for {}...", role.label()));
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_BUTTONS, r) if r == ButtonRole::ALL.len() => {
+                    let cfg_copy = {
+                        let mut st = self.state.borrow_mut();
+                        st.learn = None;
+                        st.cfg.buttons = [None; 7];
+                        st.cfg.clone()
+                    };
+                    save_config(g, &cfg_copy);
+                    worker::publish_config(&cfg_copy);
+                    let _ = g.notify("Cleared all button bindings.");
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_TUNING, r) => {
+                    let mut note: Option<String> = None;
+                    let cfg_copy = {
+                        let mut st = self.state.borrow_mut();
+                        match r {
+                            0 => {
+                                st.cfg.next_steer_lock();
+                                let _ = STEER_LOCK_OPTIONS;
+                            }
+                            1 => {
+                                st.cfg.steer_sens_pct = if st.cfg.steer_sens_pct >= 400 {
+                                    50
+                                } else {
+                                    (st.cfg.steer_sens_pct + 25).min(400)
+                                };
+                            }
+                            2 => {
+                                st.cfg.steer_deadzone_pct = (st.cfg.steer_deadzone_pct + 1) % 16;
+                            }
+                            3 => {
+                                st.cfg.steer_linearity_tenths = if st.cfg.steer_linearity_tenths >= 25 {
+                                    10
+                                } else {
+                                    st.cfg.steer_linearity_tenths + 1
+                                };
+                            }
+                            6 => {
+                                st.cfg.throttle_deadzone_pct = (st.cfg.throttle_deadzone_pct + 2) % 22;
+                                if st.cfg.throttle_deadzone_pct > 20 {
+                                    st.cfg.throttle_deadzone_pct = 0;
+                                }
+                            }
+                            8 => {
+                                st.cfg.brake_deadzone_pct = (st.cfg.brake_deadzone_pct + 2) % 22;
+                                if st.cfg.brake_deadzone_pct > 20 {
+                                    st.cfg.brake_deadzone_pct = 0;
+                                }
+                            }
+                            11 => {
+                                st.cfg.mt_shift_preset = st.cfg.mt_shift_preset.next();
+                            }
+                            12 => {
+                                let devs = worker::latest_devices();
+                                let n = st.cfg.recalibrate_resting_centers(&devs);
+                                note = Some(format!("Recalibrated {n} resting axis center(s)."));
+                            }
+                            _ => {}
+                        }
+                        st.cfg.clone()
+                    };
+                    save_config(g, &cfg_copy);
+                    worker::publish_config(&cfg_copy);
+                    if let Some(msg) = note {
+                        let _ = g.notify(&msg);
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_DEVICES, r) => {
+                    let total = menu.page().map(|p| p.rows.len()).unwrap_or(0);
+                    if total >= 2 && r == total - 2 {
+                        worker::request_rescan();
+                        let _ = g.notify("Rescanning USB wheels & pedals...");
+                        self.refresh_current_page(menu);
+                    } else if total >= 1 && r == total - 1 {
+                        let devs = worker::latest_devices();
+                        let hid_raw = worker::latest_hid_raw();
+                        let scan = hid::scan();
+                        for line in devices::format_diagnostic_snapshot(&devs, &hid_raw, &scan) {
+                            viper::log!("{line}");
+                        }
+                        let _ = g.notify(&format!("Logged {} USB device(s) to viper_universal_wheel.log", devs.len()));
+                    }
+                }
+                _ => {}
+            },
+            Event::Toggled { page, row, on } => {
+                let cfg_copy = {
+                    let mut st = self.state.borrow_mut();
+                    match (page, row) {
+                        (PAGE_MAIN, 0) => st.cfg.enabled = on,
+                        (PAGE_TUNING, 4) => st.cfg.steer_invert = on,
+                        (PAGE_TUNING, 5) => st.cfg.throttle_invert = on,
+                        (PAGE_TUNING, 7) => st.cfg.brake_invert = on,
+                        (PAGE_TUNING, 9) => st.cfg.combined_pedals = on,
+                        (PAGE_TUNING, 10) => st.cfg.brake_to_reverse = on,
+                        _ => {}
+                    }
+                    st.cfg.clone()
+                };
+                save_config(g, &cfg_copy);
+                worker::publish_config(&cfg_copy);
+                self.refresh_current_page(menu);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_titles_and_rows_are_ascii_and_fit_cleanly() {
+        let titles = ["Universal Wheel", "Bind Axes", "Bind Buttons", "Tuning & Calib", "USB Devices"];
+        for t in titles {
+            assert!(t.is_ascii(), "title must be ASCII: {t}");
+            assert!(t.len() <= 24, "title too long for Scaleform box: {t}");
+        }
+        let st = WheelState::new(Config::default());
+        for rows in [
+            WheelMenu::main_rows(&st, &[]),
+            WheelMenu::axes_rows(&st),
+            WheelMenu::buttons_rows(&st),
+            WheelMenu::tuning_rows(&st.cfg),
+            WheelMenu::devices_rows(&[]),
+        ] {
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert!(row.label.is_ascii(), "non-ASCII row label: {}", row.label);
+                assert!(row.label.len() <= 34, "row label too long: {}", row.label);
+            }
+        }
+    }
+}

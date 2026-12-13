@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Universal Wheel &amp; Pedals — VIper Settings</title>
+<style>
+  :root {
+    --bg: transparent;
+    --card: rgba(255, 255, 255, 0.045);
+    --card-border: rgba(255, 255, 255, 0.09);
+    --text: #f4f6fb;
+    --muted: #98a3b8;
+    --accent: #38bdf8;
+    --accent-dim: rgba(56, 189, 248, 0.16);
+    --good: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { padding: 12px 14px 28px; max-width: 820px; margin: 0 auto; }
+  .header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 14px; flex-wrap: wrap;
+  }
+  .header h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: 0.2px; }
+  .header .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(255,255,255,0.07); color: var(--muted);
+  }
+  .badge.live { background: rgba(52, 211, 153, 0.16); color: var(--good); }
+  .badge.accent { background: var(--accent-dim); color: var(--accent); }
+  .card {
+    background: var(--card); border: 1px solid var(--card-border);
+    border-radius: var(--radius); margin-bottom: 12px; overflow: hidden;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; cursor: pointer; user-select: none;
+    background: rgba(255,255,255,0.02); border-bottom: 1px solid var(--card-border);
+  }
+  .card.collapsed .card-head { border-bottom: none; }
+  .card.collapsed .card-body { display: none; }
+  .card-title { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 8px; }
+  .chev { display: inline-block; transition: transform 0.15s ease; color: var(--muted); }
+  .card.collapsed .chev { transform: rotate(-90deg); }
+  .card-body { padding: 12px 14px; }
+  .row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 14px; padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.05);
+  }
+  .row:last-child { border-bottom: none; }
+  .row-info strong { display: block; font-size: 13px; font-weight: 600; }
+  .row-info span { display: block; color: var(--muted); font-size: 11.5px; }
+  .ctrl { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
+  input[type="range"] { width: 130px; accent-color: var(--accent); cursor: pointer; }
+  select {
+    background: rgba(15, 23, 42, 0.85); color: var(--text);
+    border: 1px solid var(--card-border); border-radius: 6px; padding: 5px 8px;
+    font-size: 12.5px; cursor: pointer;
+  }
+  .val-pill {
+    min-width: 48px; text-align: right; font-variant-numeric: tabular-nums;
+    font-size: 12px; color: var(--accent); font-weight: 600;
+  }
+  .btn {
+    background: rgba(255,255,255,0.08); color: var(--text);
+    border: 1px solid var(--card-border); border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { background: rgba(255,255,255,0.14); }
+  .btn.primary { background: var(--accent-dim); border-color: rgba(56,189,248,0.45); color: var(--accent); }
+  .btn.danger { background: rgba(248,113,113,0.14); border-color: rgba(248,113,113,0.4); color: var(--danger); }
+  .bind-val {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; padding: 3px 8px; border-radius: 6px;
+    background: rgba(0,0,0,0.28); color: var(--text); border: 1px solid rgba(255,255,255,0.08);
+  }
+  .bind-val.empty { color: var(--muted); }
+  .dev-box {
+    background: rgba(0,0,0,0.22); border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 8px; padding: 9px 11px; margin-bottom: 8px;
+  }
+  .dev-box:last-child { margin-bottom: 0; }
+  .dev-name { font-weight: 600; font-size: 12.5px; margin-bottom: 6px; display: flex; justify-content: space-between; gap: 8px; }
+  .axis-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 6px; }
+  .axis-item { background: rgba(255,255,255,0.03); border-radius: 6px; padding: 5px 7px; }
+  .axis-item.active { outline: 1px solid var(--accent); background: var(--accent-dim); }
+  .axis-lbl { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,0.08); overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); transition: width 0.04s linear; }
+  .btn-grid { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .pad-btn {
+    padding: 2px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600;
+    background: rgba(255,255,255,0.05); color: var(--muted);
+  }
+  .pad-btn.down { background: var(--good); color: #052e16; }
+  .footer { display: flex; align-items: center; justify-content: space-between; margin-top: 10px; gap: 10px; }
+  .status-msg { font-size: 12px; color: var(--good); min-height: 18px; }
+  .note { color: var(--muted); font-size: 11.5px; margin: 4px 0 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.0</span></h1>
+      <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld) &amp; shifter support</div>
+    </div>
+    <span id="saveBadge" class="badge">Ready</span>
+  </div>
+
+  <!-- 1. Core Enable & Driving Behavior -->
+  <div class="card" id="secCore">
+    <div class="card-head" data-toggle="secCore">
+      <span class="card-title"><span class="chev">&#9662;</span>Core &amp; Driving Mode</span>
+      <span id="enabledBadge" class="badge">Off</span>
+    </div>
+    <div class="card-body">
+      <div class="row">
+        <div class="row-info">
+          <strong>Enable Wheel &amp; Pedals</strong>
+          <span>Active only while driving land vehicles &amp; boats. Yields on foot, in aircraft &amp; when any mod menu is open.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="enabled" /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Brake-to-Reverse</strong>
+          <span>On: normal GTA brake-then-reverse. Off: brake stops cleanly without auto-shifting into reverse.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="brake_to_reverse" checked /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Combined Pedals (Legacy Single-Axis)</strong>
+          <span>Off for separate Gas &amp; Brake pedals (Fanatec, Moza, Logitech, Thrustmaster). On only for shared single-axis pedals.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="combined_pedals" /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Manual Transmission Paddle Preset</strong>
+          <span>Match your Manual Transmission controller shift preset so wheel paddles shift gears seamlessly.</span>
+        </div>
+        <div class="ctrl">
+          <select id="mt_shift_preset">
+            <option value="0">LB / RB (Default)</option>
+            <option value="1">B / X (Circle / Square)</option>
+            <option value="2">D-Pad Up / Down</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. Steering & Pedal Tuning -->
+  <div class="card" id="secTuning">
+    <div class="card-head" data-toggle="secTuning">
+      <span class="card-title"><span class="chev">&#9662;</span>Steering &amp; Pedal Tuning</span>
+      <span class="badge">Lock / Deadzone / Curve / Invert</span>
+    </div>
+    <div class="card-body">
+      <div class="row">
+        <div class="row-info">
+          <strong>Steering Lock Angle</strong>
+          <span>Effective rotation mapped to full GTA steering lock (360&deg; feels natural on 900&deg; direct-drive bases).</span>
+        </div>
+        <div class="ctrl">
+          <select id="steer_lock_deg">
+            <option value="180">180&deg;</option>
+            <option value="270">270&deg;</option>
+            <option value="360">360&deg; (Recommended)</option>
+            <option value="540">540&deg;</option>
+            <option value="720">720&deg;</option>
+            <option value="900">900&deg;</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Steering Sensitivity</strong>
+          <span>Fine gain multiplier on top of Steering Lock (50%–400%).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="steer_sens_pct" min="50" max="400" step="10" value="100" />
+          <span class="val-pill" id="val_steer_sens_pct">100%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Steering Center Deadzone</strong>
+          <span>Ignores tiny wheel center noise (0%–15%).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="steer_deadzone_pct" min="0" max="15" step="1" value="2" />
+          <span class="val-pill" id="val_steer_deadzone_pct">2%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Steering Linearity (Center Softness)</strong>
+          <span>1.0 = pure linear, 1.3 = smooth highway center, 2.5 = very soft center.</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="steer_linearity_tenths" min="10" max="25" step="1" value="13" />
+          <span class="val-pill" id="val_steer_linearity_tenths">1.3</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info"><strong>Steering Invert</strong><span>Flip left/right steering direction.</span></div>
+        <div class="ctrl"><input type="checkbox" id="steer_invert" /></div>
+      </div>
+      <div class="row">
+        <div class="row-info"><strong>Throttle Deadzone &amp; Invert</strong><span>Resting deadzone (0%–20%) + manual invert override.</span></div>
+        <div class="ctrl">
+          <input type="range" id="throttle_deadzone_pct" min="0" max="20" step="1" value="3" />
+          <span class="val-pill" id="val_throttle_deadzone_pct">3%</span>
+          <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="throttle_invert" /> Inv</label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info"><strong>Brake Deadzone &amp; Invert</strong><span>Useful for Fanatec load-cell brake pre-load resting offset.</span></div>
+        <div class="ctrl">
+          <input type="range" id="brake_deadzone_pct" min="0" max="20" step="1" value="3" />
+          <span class="val-pill" id="val_brake_deadzone_pct">3%</span>
+          <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="brake_invert" /> Inv</label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info"><strong>Clutch Deadzone &amp; Invert</strong><span>Optional clutch pedal for Manual Transmission (`L3` Clutch preset).</span></div>
+        <div class="ctrl">
+          <input type="range" id="clutch_deadzone_pct" min="0" max="20" step="1" value="5" />
+          <span class="val-pill" id="val_clutch_deadzone_pct">5%</span>
+          <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="clutch_invert" /> Inv</label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info"><strong>Handbrake Axis Deadzone &amp; Invert</strong><span>Optional analog USB handbrake.</span></div>
+        <div class="ctrl">
+          <input type="range" id="handbrake_deadzone_pct" min="0" max="20" step="1" value="5" />
+          <span class="val-pill" id="val_handbrake_deadzone_pct">5%</span>
+          <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="handbrake_invert" /> Inv</label>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Saved Multi-Device Bindings -->
+  <div class="card" id="secBindings">
+    <div class="card-head" data-toggle="secBindings">
+      <span class="card-title"><span class="chev">&#9662;</span>Saved Axis &amp; Button Bindings</span>
+      <span class="badge">Per-Device VID:PID</span>
+    </div>
+    <div class="card-body">
+      <p class="note" style="margin-bottom:8px;">
+        Use the in-game <strong>Universal Wheel</strong> menu (<strong>Bind Axes</strong> / <strong>Bind Buttons</strong>) for 1-click Move-to-Bind with full 16-bit HID auto-calibration &amp; Fanatec auto-invert. Saved bindings appear here and can be cleared individually.
+      </p>
+      <div id="bindList"></div>
+    </div>
+  </div>
+
+  <!-- 4. Live USB Controller Detector (WebView2 Gamepad API) -->
+  <div class="card" id="secLive">
+    <div class="card-head" data-toggle="secLive">
+      <span class="card-title"><span class="chev">&#9662;</span>Live USB Wheel &amp; Pedal Detector</span>
+      <span id="gpBadge" class="badge">Move wheel or press pedal to wake</span>
+    </div>
+    <div class="card-body">
+      <div id="gpList"><div class="note">No browser gamepads awake yet. Turn your wheel or press a pedal to test live detection (note: some raw HID-only USB pedals may still work in-game via the mod's native hid.dll reader even if Windows hides them from the browser API).</div></div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div class="status-msg" id="statusMsg"></div>
+    <div style="display:flex;gap:8px;">
+      <button type="button" class="btn" id="btnReset">Reset Defaults</button>
+      <button type="button" class="btn primary" id="btnSave">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+
+  const DEFAULTS = {
+    enabled: false,
+    steer_lock_deg: 360,
+    steer_sens_pct: 100,
+    steer_deadzone_pct: 2,
+    steer_linearity_tenths: 13,
+    steer_invert: false,
+    throttle_deadzone_pct: 3,
+    throttle_invert: false,
+    brake_deadzone_pct: 3,
+    brake_invert: false,
+    clutch_deadzone_pct: 5,
+    clutch_invert: false,
+    handbrake_deadzone_pct: 5,
+    handbrake_invert: false,
+    combined_pedals: false,
+    brake_to_reverse: true,
+    mt_shift_preset: 0,
+    axis_steer: "",
+    axis_throttle: "",
+    axis_brake: "",
+    axis_clutch: "",
+    axis_handbrake: "",
+    btn_shift_up: "",
+    btn_shift_down: "",
+    btn_handbrake: "",
+    btn_horn: "",
+    btn_look_behind: "",
+    btn_camera: "",
+    btn_headlights: ""
+  };
+
+  const BIND_ROWS = [
+    { key: "axis_steer", label: "Steering Axis" },
+    { key: "axis_throttle", label: "Throttle Pedal" },
+    { key: "axis_brake", label: "Brake Pedal" },
+    { key: "axis_clutch", label: "Clutch Pedal" },
+    { key: "axis_handbrake", label: "Handbrake Axis" },
+    { key: "btn_shift_up", label: "Shift Up (Paddle +)" },
+    { key: "btn_shift_down", label: "Shift Down (Paddle -)" },
+    { key: "btn_handbrake", label: "Handbrake Button" },
+    { key: "btn_horn", label: "Horn Button" },
+    { key: "btn_look_behind", label: "Look Behind Button" },
+    { key: "btn_camera", label: "Camera Switch Button" },
+    { key: "btn_headlights", label: "Headlights Button" }
+  ];
+
+  let parsedDoc = { keys: {}, mod: Object.assign({}, DEFAULTS) };
+  let saveTimer = null;
+
+  // Collapsible cards
+  document.querySelectorAll(".card-head[data-toggle]").forEach((head) => {
+    head.addEventListener("click", () => {
+      const el = $(head.getAttribute("data-toggle"));
+      if (el) el.classList.toggle("collapsed");
+    });
+  });
+
+  function boolVal(v, def) {
+    if (typeof v === "boolean") return v;
+    if (typeof v === "string") return v.toLowerCase() === "true" || v === "1";
+    if (typeof v === "number") return v !== 0;
+    return def;
+  }
+
+  function numVal(v, def) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : def;
+  }
+
+  function formatBindSummary(raw) {
+    if (!raw || raw === "none") return "Unbound (bind in-game)";
+    const parts = String(raw).split(":");
+    if (parts.length >= 5) {
+      const vp = parts[0] + ":" + parts[1];
+      const page = parts[3], usage = parts[4];
+      const inv = parts[8] === "1" ? " [inv]" : "";
+      return vp + " (p" + page + ":u" + usage + ")" + inv;
+    }
+    if (parts.length >= 4) {
+      return parts[0] + ":" + parts[1] + " Btn " + parts[3];
+    }
+    return raw;
+  }
+
+  function renderBindings() {
+    const mod = parsedDoc.mod || {};
+    const box = $("bindList");
+    box.innerHTML = "";
+    BIND_ROWS.forEach((r) => {
+      const raw = mod[r.key] || "";
+      const row = document.createElement("div");
+      row.className = "row";
+      row.innerHTML =
+        '<div class="row-info"><strong>' + r.label + '</strong></div>' +
+        '<div class="ctrl">' +
+          '<span class="bind-val ' + (raw ? "" : "empty") + '">' + formatBindSummary(raw) + '</span>' +
+          (raw ? '<button type="button" class="btn danger" data-clear="' + r.key + '">Clear</button>' : '') +
+        '</div>';
+      box.appendChild(row);
+    });
+    box.querySelectorAll("button[data-clear]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.getAttribute("data-clear");
+        parsedDoc.mod[k] = "";
+        renderBindings();
+        scheduleSave();
+      });
+    });
+  }
+
+  function syncUiFromDoc() {
+    const m = parsedDoc.mod || {};
+    $("enabled").checked = boolVal(m.enabled, DEFAULTS.enabled);
+    $("brake_to_reverse").checked = boolVal(m.brake_to_reverse, DEFAULTS.brake_to_reverse);
+    $("combined_pedals").checked = boolVal(m.combined_pedals, DEFAULTS.combined_pedals);
+    $("mt_shift_preset").value = String(numVal(m.mt_shift_preset, DEFAULTS.mt_shift_preset));
+    $("steer_lock_deg").value = String(numVal(m.steer_lock_deg, DEFAULTS.steer_lock_deg));
+    $("steer_sens_pct").value = String(numVal(m.steer_sens_pct, DEFAULTS.steer_sens_pct));
+    $("steer_deadzone_pct").value = String(numVal(m.steer_deadzone_pct, DEFAULTS.steer_deadzone_pct));
+    $("steer_linearity_tenths").value = String(numVal(m.steer_linearity_tenths, DEFAULTS.steer_linearity_tenths));
+    $("steer_invert").checked = boolVal(m.steer_invert, DEFAULTS.steer_invert);
+    $("throttle_deadzone_pct").value = String(numVal(m.throttle_deadzone_pct, DEFAULTS.throttle_deadzone_pct));
+    $("throttle_invert").checked = boolVal(m.throttle_invert, DEFAULTS.throttle_invert);
+    $("brake_deadzone_pct").value = String(numVal(m.brake_deadzone_pct, DEFAULTS.brake_deadzone_pct));
+    $("brake_invert").checked = boolVal(m.brake_invert, DEFAULTS.brake_invert);
+    $("clutch_deadzone_pct").value = String(numVal(m.clutch_deadzone_pct, DEFAULTS.clutch_deadzone_pct));
+    $("clutch_invert").checked = boolVal(m.clutch_invert, DEFAULTS.clutch_invert);
+    $("handbrake_deadzone_pct").value = String(numVal(m.handbrake_deadzone_pct, DEFAULTS.handbrake_deadzone_pct));
+    $("handbrake_invert").checked = boolVal(m.handbrake_invert, DEFAULTS.handbrake_invert);
+    updatePills();
+    renderBindings();
+  }
+
+  function updatePills() {
+    const on = $("enabled").checked;
+    const eb = $("enabledBadge");
+    eb.textContent = on ? "On" : "Off";
+    eb.className = on ? "badge live" : "badge";
+    $("val_steer_sens_pct").textContent = $("steer_sens_pct").value + "%";
+    $("val_steer_deadzone_pct").textContent = $("steer_deadzone_pct").value + "%";
+    $("val_steer_linearity_tenths").textContent = (Number($("steer_linearity_tenths").value) / 10).toFixed(1);
+    $("val_throttle_deadzone_pct").textContent = $("throttle_deadzone_pct").value + "%";
+    $("val_brake_deadzone_pct").textContent = $("brake_deadzone_pct").value + "%";
+    $("val_clutch_deadzone_pct").textContent = $("clutch_deadzone_pct").value + "%";
+    $("val_handbrake_deadzone_pct").textContent = $("handbrake_deadzone_pct").value + "%";
+  }
+
+  function collectIntoDoc() {
+    const m = parsedDoc.mod || (parsedDoc.mod = {});
+    m.enabled = $("enabled").checked;
+    m.brake_to_reverse = $("brake_to_reverse").checked;
+    m.combined_pedals = $("combined_pedals").checked;
+    m.mt_shift_preset = Number($("mt_shift_preset").value);
+    m.steer_lock_deg = Number($("steer_lock_deg").value);
+    m.steer_sens_pct = Number($("steer_sens_pct").value);
+    m.steer_deadzone_pct = Number($("steer_deadzone_pct").value);
+    m.steer_linearity_tenths = Number($("steer_linearity_tenths").value);
+    m.steer_invert = $("steer_invert").checked;
+    m.throttle_deadzone_pct = Number($("throttle_deadzone_pct").value);
+    m.throttle_invert = $("throttle_invert").checked;
+    m.brake_deadzone_pct = Number($("brake_deadzone_pct").value);
+    m.brake_invert = $("brake_invert").checked;
+    m.clutch_deadzone_pct = Number($("clutch_deadzone_pct").value);
+    m.clutch_invert = $("clutch_invert").checked;
+    m.handbrake_deadzone_pct = Number($("handbrake_deadzone_pct").value);
+    m.handbrake_invert = $("handbrake_invert").checked;
+  }
+
+  async function saveNow() {
+    collectIntoDoc();
+    updatePills();
+    const badge = $("saveBadge");
+    if (window.viperMod && typeof window.viperMod.saveParsed === "function") {
+      try {
+        await window.viperMod.saveParsed(parsedDoc);
+        badge.textContent = "Saved";
+        badge.className = "badge live";
+        $("statusMsg").textContent = "Saved to mods/viper_universal_wheel.toml";
+      } catch (err) {
+        badge.textContent = "Error";
+        $("statusMsg").textContent = "Save failed: " + err;
+      }
+    } else {
+      badge.textContent = "Preview";
+      $("statusMsg").textContent = "Settings updated (preview mode)";
+    }
+  }
+
+  function scheduleSave() {
+    updatePills();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveNow, 180);
+  }
+
+  [
+    "enabled", "brake_to_reverse", "combined_pedals", "mt_shift_preset",
+    "steer_lock_deg", "steer_sens_pct", "steer_deadzone_pct", "steer_linearity_tenths", "steer_invert",
+    "throttle_deadzone_pct", "throttle_invert", "brake_deadzone_pct", "brake_invert",
+    "clutch_deadzone_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert"
+  ].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", scheduleSave);
+    el.addEventListener("change", scheduleSave);
+  });
+
+  $("btnSave").addEventListener("click", saveNow);
+  $("btnReset").addEventListener("click", () => {
+    parsedDoc.mod = Object.assign({}, DEFAULTS);
+    syncUiFromDoc();
+    saveNow();
+  });
+
+  async function initConfig() {
+    if (window.viperMod && typeof window.viperMod.getParsed === "function") {
+      try {
+        const cfg = await window.viperMod.getParsed();
+        if (cfg && typeof cfg === "object") {
+          parsedDoc = Object.assign({ keys: {}, mod: {} }, cfg);
+          parsedDoc.mod = Object.assign({}, DEFAULTS, parsedDoc.mod || {});
+        }
+      } catch (_) {}
+      if (typeof window.viperMod.onConfig === "function") {
+        window.viperMod.onConfig((cfg) => {
+          if (cfg && typeof cfg === "object") {
+            parsedDoc = Object.assign({ keys: {}, mod: {} }, cfg);
+            parsedDoc.mod = Object.assign({}, DEFAULTS, parsedDoc.mod || {});
+            syncUiFromDoc();
+          }
+        });
+      }
+    }
+    syncUiFromDoc();
+  }
+
+  // Live WebView2 Gamepad API readout (visual confirmation for multi-USB rigs)
+  const prevAxes = new Map();
+  function pollGamepads() {
+    if (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
+      const pads = Array.from(navigator.getGamepads() || []).filter(Boolean);
+      const badge = $("gpBadge");
+      const list = $("gpList");
+      if (pads.length > 0) {
+        badge.textContent = pads.length + " USB device(s) live";
+        badge.className = "badge live";
+        let html = "";
+        pads.forEach((gp) => {
+          const prev = prevAxes.get(gp.index) || [];
+          html += '<div class="dev-box"><div class="dev-name"><span>' +
+            String(gp.id || "USB Controller").replace(/[<>&]/g, "") +
+            '</span><span class="badge">#' + gp.index + ' · ' + gp.axes.length + 'ax / ' + gp.buttons.length + 'btn</span></div>';
+          html += '<div class="axis-grid">';
+          gp.axes.forEach((val, i) => {
+            const pct = Math.round(((val + 1) * 50));
+            const moved = prev[i] !== undefined && Math.abs(val - prev[i]) > 0.04;
+            html += '<div class="axis-item' + (moved ? ' active' : '') + '">' +
+              '<div class="axis-lbl"><span>Axis ' + i + '</span><span>' + val.toFixed(2) + '</span></div>' +
+              '<div class="bar"><div class="bar-fill" style="width:' + Math.max(0, Math.min(100, pct)) + '%"></div></div></div>';
+          });
+          html += '</div><div class="btn-grid">';
+          gp.buttons.forEach((b, i) => {
+            if (i < 32) {
+              html += '<span class="pad-btn' + (b.pressed ? ' down' : '') + '">B' + (i + 1) + '</span>';
+            }
+          });
+          html += '</div></div>';
+          prevAxes.set(gp.index, gp.axes.slice());
+        });
+        list.innerHTML = html;
+      }
+    }
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(pollGamepads);
+    }
+  }
+
+  initConfig();
+  pollGamepads();
+})();
+</script>
+</body>
+</html>

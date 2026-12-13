@@ -1,0 +1,32 @@
+[package]
+name = "viper-universal-wheel"
+description = "Universal USB steering wheel, mixed-brand pedal, shifter and handbrake support (Moza, Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld and any HID/winmm rig) for GTA VI."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_universal_wheel"
+crate-type = ["cdylib"]
+
+[features]
+# Synthetic multi-device (Moza + Fanatec) test hook for headless verification. Off in release builds.
+test-hook = []
+
+[dependencies]
+viper = { git = "https://github.com/viper-community/viper", rev = "3b3fe10fc8693936a8e95e549f1de589ad4075cd" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "3b3fe10fc8693936a8e95e549f1de589ad4075cd" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

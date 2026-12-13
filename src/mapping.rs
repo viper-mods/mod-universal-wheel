@@ -1,0 +1,1171 @@
+//! Wheel & pedal axis math, auto-calibration, live Move-to-Bind / Press-to-Bind learning,
+//! Manual Transmission paddle presets, and persistent configuration (`store.txt` + `viper.toml`).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::devices::{self, DeviceKey, InputDevice};
+use crate::hid;
+
+/// The 5 analog driving axes supported by Universal Wheel & Pedals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum AxisRole {
+    Steering = 0,
+    Throttle = 1,
+    Brake = 2,
+    Clutch = 3,
+    Handbrake = 4,
+}
+
+impl AxisRole {
+    pub const ALL: [AxisRole; 5] = [
+        AxisRole::Steering,
+        AxisRole::Throttle,
+        AxisRole::Brake,
+        AxisRole::Clutch,
+        AxisRole::Handbrake,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            AxisRole::Steering => "steer",
+            AxisRole::Throttle => "throttle",
+            AxisRole::Brake => "brake",
+            AxisRole::Clutch => "clutch",
+            AxisRole::Handbrake => "handbrake",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AxisRole::Steering => "Steering",
+            AxisRole::Throttle => "Throttle Pedal",
+            AxisRole::Brake => "Brake Pedal",
+            AxisRole::Clutch => "Clutch Pedal",
+            AxisRole::Handbrake => "Handbrake Axis",
+        }
+    }
+
+    pub fn prompt(self) -> &'static str {
+        match self {
+            AxisRole::Steering => "Turn wheel left/right...",
+            AxisRole::Throttle => "Press gas pedal fully...",
+            AxisRole::Brake => "Press brake pedal fully...",
+            AxisRole::Clutch => "Press clutch pedal fully...",
+            AxisRole::Handbrake => "Pull handbrake...",
+        }
+    }
+
+    pub fn is_bidirectional(self) -> bool {
+        matches!(self, AxisRole::Steering)
+    }
+}
+
+/// The 7 bindable wheel/shifter/button-box digital actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ButtonRole {
+    ShiftUp = 0,
+    ShiftDown = 1,
+    Handbrake = 2,
+    Horn = 3,
+    LookBehind = 4,
+    Camera = 5,
+    Headlights = 6,
+}
+
+impl ButtonRole {
+    pub const ALL: [ButtonRole; 7] = [
+        ButtonRole::ShiftUp,
+        ButtonRole::ShiftDown,
+        ButtonRole::Handbrake,
+        ButtonRole::Horn,
+        ButtonRole::LookBehind,
+        ButtonRole::Camera,
+        ButtonRole::Headlights,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ButtonRole::ShiftUp => "shift_up",
+            ButtonRole::ShiftDown => "shift_down",
+            ButtonRole::Handbrake => "handbrake",
+            ButtonRole::Horn => "horn",
+            ButtonRole::LookBehind => "look_behind",
+            ButtonRole::Camera => "camera",
+            ButtonRole::Headlights => "headlights",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ButtonRole::ShiftUp => "Shift Up (Paddle +)",
+            ButtonRole::ShiftDown => "Shift Down (Paddle -)",
+            ButtonRole::Handbrake => "Handbrake Button",
+            ButtonRole::Horn => "Horn",
+            ButtonRole::LookBehind => "Look Behind",
+            ButtonRole::Camera => "Camera Switch",
+            ButtonRole::Headlights => "Headlights",
+        }
+    }
+}
+
+/// Matches `Manual Transmission`'s controller shift presets so wheel paddles work out of the box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShiftPreset {
+    /// LB = Shift Down, RB = Shift Up (matches MT `LB / RB` preset).
+    #[default]
+    LbRb = 0,
+    /// X / Square = Shift Down, B / Circle = Shift Up (matches MT `B / X` preset).
+    CircleSquare = 1,
+    /// D-Pad Down = Shift Down, D-Pad Up = Shift Up (matches MT `D-Pad Up / Down` preset).
+    DpadUpDown = 2,
+}
+
+impl ShiftPreset {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CircleSquare,
+            2 => Self::DpadUpDown,
+            _ => Self::LbRb,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::LbRb => Self::CircleSquare,
+            Self::CircleSquare => Self::DpadUpDown,
+            Self::DpadUpDown => Self::LbRb,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LbRb => "LB / RB",
+            Self::CircleSquare => "B / X",
+            Self::DpadUpDown => "D-Pad U/D",
+        }
+    }
+}
+
+/// One bound analog axis on a specific USB device, with calibrated endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AxisBind {
+    pub dev: DeviceKey,
+    pub page: u16,
+    pub usage: u16,
+    /// Calibrated resting raw value (center for steering, released for pedals).
+    pub rest: i32,
+    /// Calibrated minimum raw value observed (or logical min).
+    pub cal_min: i32,
+    /// Calibrated maximum raw value observed (or logical max).
+    pub cal_max: i32,
+    /// Auto-detected or user-toggled inversion (common on Fanatec pedals!).
+    pub auto_invert: bool,
+}
+
+impl AxisBind {
+    pub fn encode(&self) -> String {
+        format!(
+            "{}:{:x}:{:x}:{}:{}:{}:{}",
+            self.dev.encode(),
+            self.page,
+            self.usage,
+            self.rest,
+            self.cal_min,
+            self.cal_max,
+            u8::from(self.auto_invert),
+        )
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let parts: Vec<&str> = s.trim().split(':').collect();
+        if parts.len() < 5 {
+            return None;
+        }
+        let dev = DeviceKey {
+            vid: u16::from_str_radix(parts[0], 16).ok()?,
+            pid: u16::from_str_radix(parts[1], 16).ok()?,
+            occ: parts[2].parse().ok()?,
+        };
+        let page = u16::from_str_radix(parts[3], 16).ok()?;
+        let usage = u16::from_str_radix(parts[4], 16).ok()?;
+        let rest = parts.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cal_min = parts.get(6).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let cal_max = parts.get(7).and_then(|v| v.parse().ok()).unwrap_or(65535);
+        let auto_invert = parts.get(8).map(|v| *v == "1" || *v == "true").unwrap_or(false);
+        Some(Self { dev, page, usage, rest, cal_min, cal_max, auto_invert })
+    }
+
+    pub fn short_label(&self) -> String {
+        let brand = hid::vendor_hint(self.dev.vid).unwrap_or("USB");
+        format!("{brand} {:04x}:{:04x} {}", self.dev.vid, self.dev.pid, hid::axis_name(self.page, self.usage))
+    }
+}
+
+/// One bound button on a specific USB device (1-based button number).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ButtonBind {
+    pub dev: DeviceKey,
+    pub button: u32,
+}
+
+impl ButtonBind {
+    pub fn encode(&self) -> String {
+        format!("{}:{}", self.dev.encode(), self.button)
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let parts: Vec<&str> = s.trim().split(':').collect();
+        if parts.len() < 4 {
+            return None;
+        }
+        let dev = DeviceKey {
+            vid: u16::from_str_radix(parts[0], 16).ok()?,
+            pid: u16::from_str_radix(parts[1], 16).ok()?,
+            occ: parts[2].parse().ok()?,
+        };
+        let button = parts[3].parse().ok()?;
+        (button > 0).then_some(Self { dev, button })
+    }
+
+    pub fn short_label(&self) -> String {
+        let brand = hid::vendor_hint(self.dev.vid).unwrap_or("USB");
+        format!("{brand} {:04x}:{:04x} Btn {}", self.dev.vid, self.dev.pid, self.button)
+    }
+}
+
+pub const STEER_LOCK_OPTIONS: [u16; 6] = [180, 270, 360, 540, 720, 900];
+
+/// Complete persistent configuration for Universal Wheel & Pedals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub enabled: bool,
+    pub axes: [Option<AxisBind>; 5],
+    pub buttons: [Option<ButtonBind>; 7],
+    /// Physical wheel rotation angle mapped to full GTA steering lock (`180..=900`, default `360`).
+    /// Effective gain is `(900 / steer_lock_deg) * (steer_sens_pct / 100)`, so a 900° Moza base
+    /// set to `360°` hits full GTA lock at ±180° turn without needing 2.5 rotations.
+    pub steer_lock_deg: u16,
+    /// Extra steering multiplier in percent (`50..=400`, default `100`).
+    pub steer_sens_pct: u16,
+    pub steer_deadzone_pct: u8,
+    /// Steering center linearity curve in tenths (`10..=25` = `1.0..=2.5`, default `13` = `1.3`).
+    pub steer_linearity_tenths: u8,
+    pub steer_invert: bool,
+    pub throttle_deadzone_pct: u8,
+    pub throttle_invert: bool,
+    pub brake_deadzone_pct: u8,
+    pub brake_invert: bool,
+    pub clutch_deadzone_pct: u8,
+    pub clutch_invert: bool,
+    pub handbrake_deadzone_pct: u8,
+    pub handbrake_invert: bool,
+    pub combined_pedals: bool,
+    pub brake_to_reverse: bool,
+    pub mt_shift_preset: ShiftPreset,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            axes: [None; 5],
+            buttons: [None; 7],
+            steer_lock_deg: 360,
+            steer_sens_pct: 100,
+            steer_deadzone_pct: 2,
+            steer_linearity_tenths: 13,
+            steer_invert: false,
+            throttle_deadzone_pct: 3,
+            throttle_invert: false,
+            brake_deadzone_pct: 3,
+            brake_invert: false,
+            clutch_deadzone_pct: 5,
+            clutch_invert: false,
+            handbrake_deadzone_pct: 5,
+            handbrake_invert: false,
+            combined_pedals: false,
+            brake_to_reverse: true,
+            mt_shift_preset: ShiftPreset::LbRb,
+        }
+    }
+}
+
+impl Config {
+    pub fn has_any_binding(&self) -> bool {
+        self.axes.iter().any(Option::is_some) || self.buttons.iter().any(Option::is_some)
+    }
+
+    pub fn effective_steer_gain(&self) -> f32 {
+        let lock = (self.steer_lock_deg as f32).clamp(180.0, 900.0);
+        let sens = (self.steer_sens_pct as f32 / 100.0).clamp(0.5, 4.0);
+        ((900.0 / lock) * sens).clamp(0.5, 6.0)
+    }
+
+    pub fn next_steer_lock(&mut self) {
+        let idx = STEER_LOCK_OPTIONS
+            .iter()
+            .position(|&d| d == self.steer_lock_deg)
+            .map(|i| (i + 1) % STEER_LOCK_OPTIONS.len())
+            .unwrap_or(2);
+        self.steer_lock_deg = STEER_LOCK_OPTIONS[idx];
+    }
+
+    #[allow(dead_code)]
+    pub fn prev_steer_lock(&mut self) {
+        let idx = STEER_LOCK_OPTIONS
+            .iter()
+            .position(|&d| d == self.steer_lock_deg)
+            .map(|i| (i + STEER_LOCK_OPTIONS.len() - 1) % STEER_LOCK_OPTIONS.len())
+            .unwrap_or(2);
+        self.steer_lock_deg = STEER_LOCK_OPTIONS[idx];
+    }
+
+    /// Serializes config as key-value pairs for `g.store()` (`store.txt`).
+    pub fn to_kv(&self) -> Vec<(String, String)> {
+        let mut kv = Vec::new();
+        let b = |v: bool| String::from(if v { "true" } else { "false" });
+        kv.push((String::from("wheel.enabled"), b(self.enabled)));
+        kv.push((String::from("wheel.steer_lock"), format!("{}", self.steer_lock_deg)));
+        kv.push((String::from("wheel.steer_sens"), format!("{}", self.steer_sens_pct)));
+        kv.push((String::from("wheel.steer_dz"), format!("{}", self.steer_deadzone_pct)));
+        kv.push((String::from("wheel.steer_lin"), format!("{}", self.steer_linearity_tenths)));
+        kv.push((String::from("wheel.steer_inv"), b(self.steer_invert)));
+        kv.push((String::from("wheel.thr_dz"), format!("{}", self.throttle_deadzone_pct)));
+        kv.push((String::from("wheel.thr_inv"), b(self.throttle_invert)));
+        kv.push((String::from("wheel.brk_dz"), format!("{}", self.brake_deadzone_pct)));
+        kv.push((String::from("wheel.brk_inv"), b(self.brake_invert)));
+        kv.push((String::from("wheel.clu_dz"), format!("{}", self.clutch_deadzone_pct)));
+        kv.push((String::from("wheel.clu_inv"), b(self.clutch_invert)));
+        kv.push((String::from("wheel.hb_dz"), format!("{}", self.handbrake_deadzone_pct)));
+        kv.push((String::from("wheel.hb_inv"), b(self.handbrake_invert)));
+        kv.push((String::from("wheel.combined"), b(self.combined_pedals)));
+        kv.push((String::from("wheel.brake_rev"), b(self.brake_to_reverse)));
+        kv.push((String::from("wheel.mt_preset"), format!("{}", self.mt_shift_preset as u8)));
+        for role in AxisRole::ALL {
+            let val = self.axes[role as usize]
+                .as_ref()
+                .map(AxisBind::encode)
+                .unwrap_or_default();
+            kv.push((format!("wheel.axis.{}", role.key()), val));
+        }
+        for role in ButtonRole::ALL {
+            let val = self.buttons[role as usize]
+                .as_ref()
+                .map(ButtonBind::encode)
+                .unwrap_or_default();
+            kv.push((format!("wheel.btn.{}", role.key()), val));
+        }
+        kv
+    }
+
+    /// Loads config from key-value lookup (works for both `store.txt` and `[mod]` TOML overrides).
+    pub fn apply_kv<'a>(&mut self, get: impl Fn(&str) -> Option<&'a str>) {
+        let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        };
+        if let Some(v) = get("wheel.enabled").or_else(|| get("enabled")).and_then(parse_bool) {
+            self.enabled = v;
+        }
+        if let Some(v) = get("wheel.steer_lock").or_else(|| get("steer_lock_deg")).and_then(|s| s.trim().parse::<u16>().ok()) {
+            self.steer_lock_deg = v.clamp(180, 900);
+        }
+        if let Some(v) = get("wheel.steer_sens").or_else(|| get("steer_sens_pct")).and_then(|s| s.trim().parse::<u16>().ok()) {
+            self.steer_sens_pct = v.clamp(50, 400);
+        }
+        if let Some(v) = get("wheel.steer_dz").or_else(|| get("steer_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.steer_deadzone_pct = v.clamp(0, 15);
+        }
+        if let Some(v) = get("wheel.steer_lin").or_else(|| get("steer_linearity_tenths")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.steer_linearity_tenths = v.clamp(10, 25);
+        }
+        if let Some(v) = get("wheel.steer_inv").or_else(|| get("steer_invert")).and_then(parse_bool) {
+            self.steer_invert = v;
+        }
+        if let Some(v) = get("wheel.thr_dz").or_else(|| get("throttle_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.throttle_deadzone_pct = v.clamp(0, 20);
+        }
+        if let Some(v) = get("wheel.thr_inv").or_else(|| get("throttle_invert")).and_then(parse_bool) {
+            self.throttle_invert = v;
+        }
+        if let Some(v) = get("wheel.brk_dz").or_else(|| get("brake_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.brake_deadzone_pct = v.clamp(0, 20);
+        }
+        if let Some(v) = get("wheel.brk_inv").or_else(|| get("brake_invert")).and_then(parse_bool) {
+            self.brake_invert = v;
+        }
+        if let Some(v) = get("wheel.clu_dz").or_else(|| get("clutch_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.clutch_deadzone_pct = v.clamp(0, 20);
+        }
+        if let Some(v) = get("wheel.clu_inv").or_else(|| get("clutch_invert")).and_then(parse_bool) {
+            self.clutch_invert = v;
+        }
+        if let Some(v) = get("wheel.hb_dz").or_else(|| get("handbrake_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.handbrake_deadzone_pct = v.clamp(0, 20);
+        }
+        if let Some(v) = get("wheel.hb_inv").or_else(|| get("handbrake_invert")).and_then(parse_bool) {
+            self.handbrake_invert = v;
+        }
+        if let Some(v) = get("wheel.combined").or_else(|| get("combined_pedals")).and_then(parse_bool) {
+            self.combined_pedals = v;
+        }
+        if let Some(v) = get("wheel.brake_rev").or_else(|| get("brake_to_reverse")).and_then(parse_bool) {
+            self.brake_to_reverse = v;
+        }
+        if let Some(v) = get("wheel.mt_preset").or_else(|| get("mt_shift_preset")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.mt_shift_preset = ShiftPreset::from_u8(v);
+        }
+        for role in AxisRole::ALL {
+            let k1 = format!("wheel.axis.{}", role.key());
+            let k2 = format!("axis_{}", role.key());
+            if let Some(raw) = get(&k1).or_else(|| get(&k2)) {
+                let t = raw.trim();
+                if t.is_empty() || t == "none" {
+                    self.axes[role as usize] = None;
+                } else if let Some(b) = AxisBind::parse(t) {
+                    self.axes[role as usize] = Some(b);
+                }
+            }
+        }
+        for role in ButtonRole::ALL {
+            let k1 = format!("wheel.btn.{}", role.key());
+            let k2 = format!("btn_{}", role.key());
+            if let Some(raw) = get(&k1).or_else(|| get(&k2)) {
+                let t = raw.trim();
+                if t.is_empty() || t == "none" {
+                    self.buttons[role as usize] = None;
+                } else if let Some(b) = ButtonBind::parse(t) {
+                    self.buttons[role as usize] = Some(b);
+                }
+            }
+        }
+    }
+
+    /// Re-samples the current raw value of every bound axis as its neutral resting center/floor.
+    pub fn recalibrate_resting_centers(&mut self, devs: &[InputDevice]) -> usize {
+        let mut updated = 0;
+        for role in AxisRole::ALL {
+            if let Some(bind) = self.axes[role as usize].as_mut() {
+                if let Some(dev) = devices::find_device(devs, bind.dev) {
+                    if let Some(ax) = dev.axis(bind.page, bind.usage) {
+                        if ax.seen {
+                            bind.rest = ax.raw;
+                            if bind.cal_min >= bind.cal_max {
+                                bind.cal_min = ax.min;
+                                bind.cal_max = ax.max;
+                            }
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+        }
+        updated
+    }
+}
+
+/// Real-time computed driving controls ready to feed into GTA VI.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DrivingOutputs {
+    /// `-1.0` (full left) to `+1.0` (full right); `None` if steering unbound.
+    pub steer: Option<f32>,
+    /// `0.0..=1.0`; `None` if throttle unbound.
+    pub throttle: Option<f32>,
+    /// `0.0..=1.0`; `None` if brake unbound.
+    pub brake: Option<f32>,
+    /// `0.0..=1.0`; `None` if clutch unbound.
+    pub clutch: Option<f32>,
+    /// `0.0..=1.0`; `None` if neither handbrake axis nor button is bound.
+    pub handbrake: Option<f32>,
+    /// Bitmask indexed by `ButtonRole as u32`.
+    pub buttons: u32,
+}
+
+impl DrivingOutputs {
+    pub fn btn(&self, role: ButtonRole) -> bool {
+        (self.buttons & (1u32 << (role as u32))) != 0
+    }
+}
+
+/// Pure `no_std` power approximation `x^exp` for `x in [0.0, 1.0]` and `exp in [1.0, 2.5]`.
+/// Uses smooth polynomial interpolation between `x^1`, `x^1.5`, `x^2`, `x^2.5` (exact at integer
+/// and half-integer points, strictly monotonic, zero libm dependency!).
+pub fn curve_pow(x: f32, exp: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let e = exp.clamp(1.0, 2.5);
+    if (e - 1.0).abs() < 0.01 {
+        return x;
+    }
+    // Newton-Raphson sqrt(x) (6 iterations -> exact to f32 precision on [0,1]).
+    let mut sx = x;
+    let mut i = 0;
+    while i < 6 {
+        sx = 0.5 * (sx + x / sx);
+        i += 1;
+    }
+    let x1 = x;
+    let x15 = x * sx;
+    let x2 = x * x;
+    let x25 = x2 * sx;
+    if e <= 1.5 {
+        let t = (e - 1.0) * 2.0;
+        x1 + (x15 - x1) * t
+    } else if e <= 2.0 {
+        let t = (e - 1.5) * 2.0;
+        x15 + (x2 - x15) * t
+    } else {
+        let t = (e - 2.0) * 2.0;
+        x2 + (x25 - x2) * t
+    }
+}
+
+/// Maps raw steering axis to `-1.0..=1.0` with resting center, deadzone, linearity, lock gain & invert.
+pub fn map_steering(
+    raw: i32,
+    bind: &AxisBind,
+    axis_min: i32,
+    axis_max: i32,
+    lock_gain: f32,
+    deadzone_pct: u8,
+    linearity_tenths: u8,
+    user_invert: bool,
+) -> f32 {
+    let lo = if bind.cal_min < bind.cal_max { bind.cal_min } else { axis_min };
+    let hi = if bind.cal_min < bind.cal_max { bind.cal_max } else { axis_max };
+    if hi <= lo {
+        return 0.0;
+    }
+    let center = if bind.rest > lo && bind.rest < hi {
+        bind.rest as f64
+    } else {
+        (lo as f64 + hi as f64) * 0.5
+    };
+    let half = ((hi as f64 - center).max(center - lo as f64)).max(1.0);
+    let mut v = ((raw as f64 - center) / half).clamp(-1.0, 1.0) as f32;
+    let inv = bind.auto_invert ^ user_invert;
+    if inv {
+        v = -v;
+    }
+    let dz = (deadzone_pct as f32 / 100.0).clamp(0.0, 0.25);
+    let av = if v < 0.0 { -v } else { v };
+    if av <= dz {
+        return 0.0;
+    }
+    let scaled = ((av - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+    let shaped = curve_pow(scaled, (linearity_tenths as f32 / 10.0).clamp(1.0, 2.5));
+    let out = (shaped * lock_gain).clamp(0.0, 1.0);
+    if v < 0.0 { -out } else { out }
+}
+
+/// Maps raw pedal axis to `0.0..=1.0` with calibrated resting floor, auto-invert (for Fanatec
+/// inverted pedals!), user invert, and deadzone.
+pub fn map_pedal(
+    raw: i32,
+    bind: &AxisBind,
+    axis_min: i32,
+    axis_max: i32,
+    deadzone_pct: u8,
+    user_invert: bool,
+) -> f32 {
+    let lo = if bind.cal_min < bind.cal_max { bind.cal_min } else { axis_min };
+    let hi = if bind.cal_min < bind.cal_max { bind.cal_max } else { axis_max };
+    if hi <= lo {
+        return 0.0;
+    }
+    let eff_invert = bind.auto_invert ^ user_invert;
+    // Use calibrated rest endpoint when valid so load-cell brake resting offset never triggers drag!
+    let t = if eff_invert {
+        // Resting high (near `rest` or `hi`), pressed goes DOWN toward `lo`.
+        let top = if bind.rest > lo && bind.rest <= hi { bind.rest as f64 } else { hi as f64 };
+        let span = (top - lo as f64).max(1.0);
+        ((top - raw as f64) / span).clamp(0.0, 1.0) as f32
+    } else {
+        // Resting low (near `rest` or `lo`), pressed goes UP toward `hi`.
+        let bot = if bind.rest >= lo && bind.rest < hi { bind.rest as f64 } else { lo as f64 };
+        let span = (hi as f64 - bot).max(1.0);
+        ((raw as f64 - bot) / span).clamp(0.0, 1.0) as f32
+    };
+    let dz = (deadzone_pct as f32 / 100.0).clamp(0.0, 0.30);
+    if t <= dz {
+        0.0
+    } else {
+        ((t - dz) / (1.0 - dz)).clamp(0.0, 1.0)
+    }
+}
+
+/// Splits a center-resting combined pedal axis into `(throttle, brake)`.
+pub fn map_combined_pedals(
+    raw: i32,
+    bind: &AxisBind,
+    axis_min: i32,
+    axis_max: i32,
+    thr_dz: u8,
+    brk_dz: u8,
+    invert: bool,
+) -> (f32, f32) {
+    let signed = map_steering(raw, bind, axis_min, axis_max, 1.0, 0, 10, invert);
+    let apply_dz = |v: f32, dz_pct: u8| {
+        let dz = (dz_pct as f32 / 100.0).clamp(0.0, 0.30);
+        if v <= dz { 0.0 } else { ((v - dz) / (1.0 - dz)).clamp(0.0, 1.0) }
+    };
+    if signed >= 0.0 {
+        (apply_dz(signed, thr_dz), 0.0)
+    } else {
+        (0.0, apply_dz(-signed, brk_dz))
+    }
+}
+
+/// Computes live driving outputs from the current multi-device snapshot and config.
+pub fn compute(cfg: &Config, devs: &[InputDevice]) -> DrivingOutputs {
+    let mut out = DrivingOutputs::default();
+    let sample_of = |bind: &AxisBind| -> Option<(i32, i32, i32)> {
+        let d = devices::find_device(devs, bind.dev)?;
+        let ax = d.axis(bind.page, bind.usage)?;
+        ax.seen.then_some((ax.raw, ax.min, ax.max))
+    };
+
+    if let Some(bind) = &cfg.axes[AxisRole::Steering as usize] {
+        if let Some((raw, lo, hi)) = sample_of(bind) {
+            out.steer = Some(map_steering(
+                raw,
+                bind,
+                lo,
+                hi,
+                cfg.effective_steer_gain(),
+                cfg.steer_deadzone_pct,
+                cfg.steer_linearity_tenths,
+                cfg.steer_invert,
+            ));
+        }
+    }
+
+    if cfg.combined_pedals {
+        if let Some(bind) = &cfg.axes[AxisRole::Throttle as usize] {
+            if let Some((raw, lo, hi)) = sample_of(bind) {
+                let (thr, brk) = map_combined_pedals(
+                    raw,
+                    bind,
+                    lo,
+                    hi,
+                    cfg.throttle_deadzone_pct,
+                    cfg.brake_deadzone_pct,
+                    cfg.throttle_invert,
+                );
+                out.throttle = Some(thr);
+                out.brake = Some(brk);
+            }
+        }
+    } else {
+        if let Some(bind) = &cfg.axes[AxisRole::Throttle as usize] {
+            if let Some((raw, lo, hi)) = sample_of(bind) {
+                out.throttle = Some(map_pedal(raw, bind, lo, hi, cfg.throttle_deadzone_pct, cfg.throttle_invert));
+            }
+        }
+        if let Some(bind) = &cfg.axes[AxisRole::Brake as usize] {
+            if let Some((raw, lo, hi)) = sample_of(bind) {
+                out.brake = Some(map_pedal(raw, bind, lo, hi, cfg.brake_deadzone_pct, cfg.brake_invert));
+            }
+        }
+    }
+
+    if let Some(bind) = &cfg.axes[AxisRole::Clutch as usize] {
+        if let Some((raw, lo, hi)) = sample_of(bind) {
+            out.clutch = Some(map_pedal(raw, bind, lo, hi, cfg.clutch_deadzone_pct, cfg.clutch_invert));
+        }
+    }
+
+    let mut hb: Option<f32> = None;
+    if let Some(bind) = &cfg.axes[AxisRole::Handbrake as usize] {
+        if let Some((raw, lo, hi)) = sample_of(bind) {
+            hb = Some(map_pedal(raw, bind, lo, hi, cfg.handbrake_deadzone_pct, cfg.handbrake_invert));
+        }
+    }
+
+    for role in ButtonRole::ALL {
+        if let Some(bind) = &cfg.buttons[role as usize] {
+            if let Some(d) = devices::find_device(devs, bind.dev) {
+                if d.button_down(bind.button) {
+                    out.buttons |= 1u32 << (role as u32);
+                }
+            }
+        }
+    }
+    if out.btn(ButtonRole::Handbrake) {
+        hb = Some(1.0);
+    } else if cfg.buttons[ButtonRole::Handbrake as usize].is_some() && hb.is_none() {
+        hb = Some(0.0);
+    }
+    out.handbrake = hb;
+
+    out
+}
+
+// --- Live Move-to-Bind & Press-to-Bind Learner ---------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct AxisBaseline {
+    dev: DeviceKey,
+    page: u16,
+    usage: u16,
+    rest: i32,
+    min: i32,
+    max: i32,
+    peak_raw: i32,
+    peak_frac: f32,
+}
+
+#[derive(Clone, Debug)]
+pub enum LearnKind {
+    Axis {
+        role: AxisRole,
+        baselines: Vec<AxisBaseline>,
+        /// Once an axis crosses the detection threshold, keep sampling peak travel for ~400 ms
+        /// (so pedals calibrate their true resting & pressed endpoints + auto-invert!).
+        locked_idx: Option<usize>,
+        locked_at_ms: u64,
+    },
+    Button {
+        role: ButtonRole,
+        initial_down: Vec<(DeviceKey, u32)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct LearnSession {
+    pub kind: LearnKind,
+    pub started_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LearnResult {
+    Pending,
+    BoundAxis(AxisRole, AxisBind),
+    BoundButton(ButtonRole, ButtonBind),
+    TimedOut,
+}
+
+const LEARN_TIMEOUT_MS: u64 = 10_000;
+const AXIS_DETECT_THRESHOLD: f32 = 0.18;
+const PEDAL_LOCK_SETTLE_MS: u64 = 450;
+
+impl LearnSession {
+    pub fn start_axis(role: AxisRole, devs: &[InputDevice], now_ms: u64) -> Self {
+        let mut baselines = Vec::new();
+        for d in devs {
+            for a in &d.axes {
+                if a.seen && a.max > a.min {
+                    baselines.push(AxisBaseline {
+                        dev: d.key,
+                        page: a.page,
+                        usage: a.usage,
+                        rest: a.raw,
+                        min: a.min,
+                        max: a.max,
+                        peak_raw: a.raw,
+                        peak_frac: 0.0,
+                    });
+                }
+            }
+        }
+        Self {
+            kind: LearnKind::Axis { role, baselines, locked_idx: None, locked_at_ms: 0 },
+            started_ms: now_ms,
+        }
+    }
+
+    pub fn start_button(role: ButtonRole, devs: &[InputDevice], now_ms: u64) -> Self {
+        let mut initial_down = Vec::new();
+        for d in devs {
+            for &b in &d.pressed {
+                initial_down.push((d.key, b));
+            }
+        }
+        Self {
+            kind: LearnKind::Button { role, initial_down },
+            started_ms: now_ms,
+        }
+    }
+
+    pub fn step(&mut self, devs: &[InputDevice], now_ms: u64) -> LearnResult {
+        if now_ms.saturating_sub(self.started_ms) >= LEARN_TIMEOUT_MS {
+            return LearnResult::TimedOut;
+        }
+        match &mut self.kind {
+            LearnKind::Axis { role, baselines, locked_idx, locked_at_ms } => {
+                // Capture any axis that became seen after start.
+                for d in devs {
+                    for a in &d.axes {
+                        if !a.seen || a.max <= a.min {
+                            continue;
+                        }
+                        if !baselines.iter().any(|b| b.dev == d.key && b.page == a.page && b.usage == a.usage) {
+                            baselines.push(AxisBaseline {
+                                dev: d.key,
+                                page: a.page,
+                                usage: a.usage,
+                                rest: a.raw,
+                                min: a.min,
+                                max: a.max,
+                                peak_raw: a.raw,
+                                peak_frac: 0.0,
+                            });
+                        }
+                    }
+                }
+                let mut best: Option<(usize, f32)> = None;
+                for (i, bl) in baselines.iter_mut().enumerate() {
+                    let Some(d) = devices::find_device(devs, bl.dev) else { continue };
+                    let Some(ax) = d.axis(bl.page, bl.usage) else { continue };
+                    if !ax.seen || bl.max <= bl.min {
+                        continue;
+                    }
+                    let span = (bl.max as f64 - bl.min as f64).max(1.0);
+                    let delta = ((ax.raw as f64 - bl.rest as f64).abs() / span) as f32;
+                    if delta > bl.peak_frac {
+                        bl.peak_frac = delta;
+                        bl.peak_raw = ax.raw;
+                    }
+                    if delta >= AXIS_DETECT_THRESHOLD {
+                        if best.map(|(_, bf)| delta > bf).unwrap_or(true) {
+                            best = Some((i, delta));
+                        }
+                    }
+                }
+
+                if let Some(idx) = *locked_idx {
+                    if role.is_bidirectional() || now_ms.saturating_sub(*locked_at_ms) >= PEDAL_LOCK_SETTLE_MS {
+                        let bl = &baselines[idx];
+                        let auto_invert = !role.is_bidirectional() && bl.peak_raw < bl.rest;
+                        let (cal_min, cal_max) = if role.is_bidirectional() {
+                            (bl.min, bl.max)
+                        } else if auto_invert {
+                            // Pedal rested high (`bl.rest`) and moved down to `bl.peak_raw` (use full lower range
+                            // if peak reached near bottom, else calibrate directly to observed floor).
+                            let lo = bl.peak_raw.min(bl.min);
+                            (lo, bl.rest.max(lo + 1))
+                        } else {
+                            let hi = bl.peak_raw.max(bl.max);
+                            (bl.rest.min(hi - 1), hi)
+                        };
+                        return LearnResult::BoundAxis(
+                            *role,
+                            AxisBind {
+                                dev: bl.dev,
+                                page: bl.page,
+                                usage: bl.usage,
+                                rest: bl.rest,
+                                cal_min,
+                                cal_max,
+                                auto_invert,
+                            },
+                        );
+                    }
+                } else if let Some((idx, _)) = best {
+                    if role.is_bidirectional() {
+                        let bl = &baselines[idx];
+                        return LearnResult::BoundAxis(
+                            *role,
+                            AxisBind {
+                                dev: bl.dev,
+                                page: bl.page,
+                                usage: bl.usage,
+                                rest: bl.rest,
+                                cal_min: bl.min,
+                                cal_max: bl.max,
+                                auto_invert: false,
+                            },
+                        );
+                    } else {
+                        *locked_idx = Some(idx);
+                        *locked_at_ms = now_ms;
+                    }
+                }
+                LearnResult::Pending
+            }
+            LearnKind::Button { role, initial_down } => {
+                for d in devs {
+                    for &b in &d.pressed {
+                        if !initial_down.contains(&(d.key, b)) {
+                            return LearnResult::BoundButton(*role, ButtonBind { dev: d.key, button: b });
+                        }
+                    }
+                }
+                LearnResult::Pending
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::{AxisSample, Backend};
+
+    fn make_moza_and_fanatec(steer_raw: i32, gas_raw: i32, brake_raw: i32, clutch_raw: i32, paddle_up: bool) -> Vec<InputDevice> {
+        alloc::vec![
+            InputDevice {
+                key: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 },
+                name: String::from("MOZA R9 Base"),
+                backend: Backend::Hid,
+                tag: String::from("vid_346e&pid_0004"),
+                axes: alloc::vec![AxisSample {
+                    page: hid::PAGE_GENERIC,
+                    usage: 0x30,
+                    name: String::from("X"),
+                    raw: steer_raw,
+                    min: -32768,
+                    max: 32767,
+                    seen: true,
+                }],
+                button_count: 16,
+                pressed: if paddle_up { alloc::vec![2] } else { Vec::new() },
+                live: true,
+                reports: 10,
+                note: String::new(),
+            },
+            InputDevice {
+                key: DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 },
+                name: String::from("Fanatec ClubSport Pedals V3"),
+                backend: Backend::Hid,
+                tag: String::from("vid_0eb7&pid_183b"),
+                axes: alloc::vec![
+                    // Inverted gas pedal (rests at 65535, pressed = 0)
+                    AxisSample {
+                        page: hid::PAGE_GENERIC,
+                        usage: 0x31,
+                        name: String::from("Y"),
+                        raw: gas_raw,
+                        min: 0,
+                        max: 65535,
+                        seen: true,
+                    },
+                    // Load-cell brake with resting offset at 4200, pressed = 65535
+                    AxisSample {
+                        page: hid::PAGE_GENERIC,
+                        usage: 0x32,
+                        name: String::from("Z"),
+                        raw: brake_raw,
+                        min: 0,
+                        max: 65535,
+                        seen: true,
+                    },
+                    AxisSample {
+                        page: hid::PAGE_SIMULATION,
+                        usage: hid::USAGE_SIM_CLUTCH,
+                        name: String::from("Clutch"),
+                        raw: clutch_raw,
+                        min: 0,
+                        max: 65535,
+                        seen: true,
+                    },
+                ],
+                button_count: 0,
+                pressed: Vec::new(),
+                live: true,
+                reports: 10,
+                note: String::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn move_to_bind_auto_detects_moza_steer_and_fanatec_inverted_gas_and_loadcell_brake() {
+        let rest_devs = make_moza_and_fanatec(0, 65535, 4200, 0, false);
+
+        // 1. Bind Moza Steering
+        let mut learn = LearnSession::start_axis(AxisRole::Steering, &rest_devs, 1000);
+        let turned = make_moza_and_fanatec(12000, 65535, 4200, 0, false);
+        let res = learn.step(&turned, 1100);
+        let steer_bind = match res {
+            LearnResult::BoundAxis(AxisRole::Steering, b) => b,
+            other => panic!("expected BoundAxis Steering, got {other:?}"),
+        };
+        assert_eq!(steer_bind.dev.vid, 0x346E);
+        assert!(!steer_bind.auto_invert);
+
+        // 2. Bind Fanatec inverted Gas pedal (rest=65535 -> pressed=5000)
+        let mut learn_gas = LearnSession::start_axis(AxisRole::Throttle, &rest_devs, 2000);
+        let pressed_gas = make_moza_and_fanatec(0, 5000, 4200, 0, false);
+        assert_eq!(learn_gas.step(&pressed_gas, 2100), LearnResult::Pending);
+        let gas_bind = match learn_gas.step(&pressed_gas, 2600) {
+            LearnResult::BoundAxis(AxisRole::Throttle, b) => b,
+            other => panic!("expected BoundAxis Throttle, got {other:?}"),
+        };
+        assert_eq!(gas_bind.dev.vid, 0x0EB7);
+        assert!(gas_bind.auto_invert, "Fanatec inverted gas pedal must auto-detect invert!");
+        assert_eq!(gas_bind.rest, 65535);
+
+        // 3. Bind Fanatec load-cell Brake pedal (rest=4200 -> pressed=65535)
+        let mut learn_brk = LearnSession::start_axis(AxisRole::Brake, &rest_devs, 3000);
+        let pressed_brk = make_moza_and_fanatec(0, 65535, 65535, 0, false);
+        assert_eq!(learn_brk.step(&pressed_brk, 3100), LearnResult::Pending);
+        let brk_bind = match learn_brk.step(&pressed_brk, 3600) {
+            LearnResult::BoundAxis(AxisRole::Brake, b) => b,
+            other => panic!("expected BoundAxis Brake, got {other:?}"),
+        };
+        assert!(!brk_bind.auto_invert);
+        assert_eq!(brk_bind.rest, 4200);
+
+        // 4. Verify live outputs at rest = 0 (no load-cell drag, no inverted gas stuck at 1.0!)
+        let mut cfg = Config::default();
+        cfg.enabled = true;
+        cfg.axes[AxisRole::Steering as usize] = Some(steer_bind);
+        cfg.axes[AxisRole::Throttle as usize] = Some(gas_bind);
+        cfg.axes[AxisRole::Brake as usize] = Some(brk_bind);
+        let at_rest = compute(&cfg, &rest_devs);
+        assert_eq!(at_rest.steer, Some(0.0));
+        assert_eq!(at_rest.throttle, Some(0.0));
+        assert_eq!(at_rest.brake, Some(0.0));
+
+        // 5. Half-pressed inverted Fanatec gas & half-pressed load-cell brake
+        let active = make_moza_and_fanatec(8192, 32768, 34868, 0, true);
+        let out = compute(&cfg, &active);
+        assert!(out.steer.unwrap() > 0.35, "360° lock on 900° wheel amplifies 25% turn cleanly");
+        assert!((out.throttle.unwrap() - 0.485).abs() < 0.05);
+        assert!((out.brake.unwrap() - 0.485).abs() < 0.05);
+    }
+
+    #[test]
+    fn steering_lock_deadzone_linearity_and_invert() {
+        let bind = AxisBind {
+            dev: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 },
+            page: 0x01,
+            usage: 0x30,
+            rest: 0,
+            cal_min: -32768,
+            cal_max: 32767,
+            auto_invert: false,
+        };
+        // Inside 5% deadzone -> 0
+        assert_eq!(map_steering(1000, &bind, -32768, 32767, 2.5, 5, 13, false), 0.0);
+        // Linearity 2.0 softens small center movements vs 1.0
+        let lin1 = map_steering(10000, &bind, -32768, 32767, 1.0, 0, 10, false);
+        let lin2 = map_steering(10000, &bind, -32768, 32767, 1.0, 0, 20, false);
+        assert!(lin2 < lin1 && lin2 > 0.0);
+        // Invert flips sign
+        let inv = map_steering(10000, &bind, -32768, 32767, 1.0, 0, 10, true);
+        assert!((inv + lin1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn combined_pedals_split_center_axis() {
+        let bind = AxisBind {
+            dev: DeviceKey { vid: 0x046D, pid: 0xC24F, occ: 0 },
+            page: 0x01,
+            usage: 0x31,
+            rest: 32768,
+            cal_min: 0,
+            cal_max: 65535,
+            auto_invert: false,
+        };
+        let (t0, b0) = map_combined_pedals(32768, &bind, 0, 65535, 3, 3, false);
+        assert_eq!((t0, b0), (0.0, 0.0));
+        let (t1, b1) = map_combined_pedals(65535, &bind, 0, 65535, 3, 3, false);
+        assert!((t1 - 1.0).abs() < 1e-4 && b1 == 0.0);
+        let (t2, b2) = map_combined_pedals(0, &bind, 0, 65535, 3, 3, false);
+        assert!(t2 == 0.0 && (b2 - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn config_kv_round_trips_multi_device_bindings() {
+        let mut cfg = Config::default();
+        cfg.enabled = true;
+        cfg.steer_lock_deg = 540;
+        cfg.steer_sens_pct = 125;
+        cfg.steer_deadzone_pct = 4;
+        cfg.steer_linearity_tenths = 16;
+        cfg.brake_to_reverse = false;
+        cfg.mt_shift_preset = ShiftPreset::CircleSquare;
+        cfg.axes[AxisRole::Steering as usize] = Some(AxisBind {
+            dev: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 },
+            page: 0x01,
+            usage: 0x30,
+            rest: 0,
+            cal_min: -32768,
+            cal_max: 32767,
+            auto_invert: false,
+        });
+        cfg.axes[AxisRole::Brake as usize] = Some(AxisBind {
+            dev: DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 },
+            page: 0x02,
+            usage: 0xC5,
+            rest: 4200,
+            cal_min: 4200,
+            cal_max: 65535,
+            auto_invert: true,
+        });
+        cfg.buttons[ButtonRole::ShiftUp as usize] = Some(ButtonBind {
+            dev: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 },
+            button: 12,
+        });
+
+        let pairs = cfg.to_kv();
+        let mut parsed = Config::default();
+        parsed.apply_kv(|k| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn press_to_bind_ignores_already_held_buttons() {
+        let held = make_moza_and_fanatec(0, 65535, 4200, 0, true);
+        let mut learn = LearnSession::start_button(ButtonRole::ShiftUp, &held, 100);
+        // Button 2 was already held -> stays Pending
+        assert_eq!(learn.step(&held, 200), LearnResult::Pending);
+        let mut next = held.clone();
+        next[0].pressed.push(5);
+        assert_eq!(
+            learn.step(&next, 300),
+            LearnResult::BoundButton(
+                ButtonRole::ShiftUp,
+                ButtonBind { dev: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 }, button: 5 }
+            )
+        );
+    }
+
+    #[test]
+    fn recalibrate_resting_centers_updates_load_cell_offset() {
+        let mut cfg = Config::default();
+        cfg.axes[AxisRole::Brake as usize] = Some(AxisBind {
+            dev: DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 },
+            page: 0x01,
+            usage: 0x32,
+            rest: 0,
+            cal_min: 0,
+            cal_max: 65535,
+            auto_invert: false,
+        });
+        let devs = make_moza_and_fanatec(0, 65535, 6100, 0, false);
+        assert_eq!(cfg.recalibrate_resting_centers(&devs), 1);
+        assert_eq!(cfg.axes[AxisRole::Brake as usize].unwrap().rest, 6100);
+        let out = compute(&cfg, &devs);
+        assert_eq!(out.brake, Some(0.0));
+    }
+
+    #[test]
+    fn curve_pow_is_monotonic_and_lock_cycles_cleanly() {
+        let mut prev = 0.0f32;
+        for step in 1..=20 {
+            let x = step as f32 / 20.0;
+            let y = curve_pow(x, 1.8);
+            assert!(y > prev && y <= 1.0001);
+            prev = y;
+        }
+        let mut cfg = Config::default();
+        assert_eq!(cfg.steer_lock_deg, 360);
+        cfg.next_steer_lock();
+        assert_eq!(cfg.steer_lock_deg, 540);
+        cfg.prev_steer_lock();
+        assert_eq!(cfg.steer_lock_deg, 360);
+    }
+}

@@ -174,7 +174,7 @@ impl WheelMenu {
                 .description("On: normal GTA brake-then-reverse. Off: brake stops without auto-reverse"),
             Row::action("MT Paddle Preset")
                 .detail(cfg.mt_shift_preset.label())
-                .description("Enter: cycle Manual Transmission paddle preset (LB/RB, B/X, D-Pad U/D)"),
+                .description("Enter: cycle Manual Transmission paddle preset (LB/RB, B/X, D-Pad U/D, Off)"),
             Row::action("Re-Calibrate Resting Centers")
                 .description("Take feet off pedals, center wheel & press Enter to capture neutral resting values"),
         ]
@@ -288,6 +288,18 @@ impl MenuHandler for WheelMenu {
                     drop(st);
                     save_config(g, &cfg_copy);
                     worker::publish_config(&cfg_copy);
+                    viper::log!(
+                        "universal-wheel: bound axis {} -> {} {:02x}:{:02x} ({}) rest={} range={}..{} auto_inv={}",
+                        role.key(),
+                        bind.dev.encode(),
+                        bind.page,
+                        bind.usage,
+                        hid::axis_name(bind.page, bind.usage),
+                        bind.rest,
+                        bind.cal_min,
+                        bind.cal_max,
+                        bind.auto_invert
+                    );
                     let inv_note = if bind.auto_invert { " (auto-inverted)" } else { "" };
                     let _ = g.notify(&format!("Bound {}: {}{inv_note}", role.label(), bind.short_label()));
                     self.refresh_current_page(menu);
@@ -301,6 +313,12 @@ impl MenuHandler for WheelMenu {
                     drop(st);
                     save_config(g, &cfg_copy);
                     worker::publish_config(&cfg_copy);
+                    viper::log!(
+                        "universal-wheel: bound btn {} -> {} btn={}",
+                        role.key(),
+                        bind.dev.encode(),
+                        bind.button
+                    );
                     let _ = g.notify(&format!("Bound {}: {}", role.label(), bind.short_label()));
                     self.refresh_current_page(menu);
                     return;
@@ -462,6 +480,9 @@ impl MenuHandler for WheelMenu {
                             12 => {
                                 let devs = worker::latest_devices();
                                 let n = st.cfg.recalibrate_resting_centers(&devs);
+                                for line in st.cfg.diagnostic_lines() {
+                                    viper::log!("{line}");
+                                }
                                 note = Some(format!("Recalibrated {n} resting axis center(s)."));
                             }
                             _ => {}
@@ -485,7 +506,11 @@ impl MenuHandler for WheelMenu {
                         let devs = worker::latest_devices();
                         let hid_raw = worker::latest_hid_raw();
                         let scan = hid::scan();
+                        let cfg_lines = self.state.borrow().cfg.diagnostic_lines();
                         for line in devices::format_diagnostic_snapshot(&devs, &hid_raw, &scan) {
+                            viper::log!("{line}");
+                        }
+                        for line in cfg_lines {
                             viper::log!("{line}");
                         }
                         let _ = g.notify(&format!("Logged {} USB device(s) to viper_universal_wheel.log", devs.len()));

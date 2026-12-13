@@ -78,10 +78,13 @@ pub fn axis_count(c: &DeviceCaps) -> usize {
     seen.len()
 }
 
-/// Counts total declared buttons across all button capabilities.
+/// Counts total declared buttons on Usage Page `0x09` (Button) only.
+/// Ignores PID/FFB status flags (Usage Page `0x0F`, e.g. Moza R9 actuator status bits) that stay
+/// permanently asserted and are not user-pressable buttons.
 pub fn cap_button_count(c: &DeviceCaps) -> usize {
     c.buttons
         .iter()
+        .filter(|b| b.page == PAGE_BUTTON)
         .map(|b| (b.usage_max.max(b.usage_min) - b.usage_min) as usize + 1)
         .sum()
 }
@@ -540,7 +543,9 @@ impl State {
                 }
             }
         }
-        for b in &caps.buttons {
+        // Only expose real user buttons on Usage Page 0x09 (Button). Ignore PID/FFB status pages
+        // such as 0x0F (Moza R9 actuator flags), which otherwise appear permanently stuck pressed.
+        for b in caps.buttons.iter().filter(|b| b.page == PAGE_BUTTON) {
             s.buttons.push(Buttons {
                 page: b.page,
                 report_id: b.report_id,
@@ -737,12 +742,13 @@ pub fn caps_lines(c: &DeviceCaps) -> Vec<String> {
     }
     for b in &c.buttons {
         out.push(format!(
-            "  btn {:02x}:{:02x}-{:02x} id={} ({} btns)",
+            "  btn {:02x}:{:02x}-{:02x} id={} ({} btns){}",
             b.page,
             b.usage_min,
             b.usage_max,
             b.report_id,
-            (b.usage_max.max(b.usage_min) - b.usage_min) as u32 + 1
+            (b.usage_max.max(b.usage_min) - b.usage_min) as u32 + 1,
+            if b.page == PAGE_BUTTON { "" } else { " [ignored]" }
         ));
     }
     out
@@ -802,7 +808,7 @@ mod imp {
     const ERROR_IO_PENDING: u32 = 997;
     const ERROR_NO_MORE_ITEMS: u32 = 259;
     const HIDP_INPUT: u32 = 0;
-    const MAX_DRAIN: usize = 64;
+    const MAX_DRAIN: usize = 128;
     const MAX_POLL_FAILS: u32 = 3;
 
     type LoadLibraryW = unsafe extern "system" fn(*const u16) -> *const u8;
@@ -1620,5 +1626,68 @@ mod tests {
         assert_eq!(st.axes[3].name(), "Clutch");
         assert!((st.axes[3].unit() - 0.5).abs() < 1e-3);
         assert_eq!(st.pressed(), vec![1, 2]);
+    }
+
+    #[test]
+    fn ignores_pid_ffb_status_buttons_on_page_0f_and_decodes_fanatec_0_4095() {
+        // Real MOZA R9 Base (346e:0002) descriptor: 128 real buttons on page 0x09 + 5 FFB PID flags on page 0x0F.
+        let moza_caps = DeviceCaps {
+            usage_page: PAGE_GENERIC,
+            usage: USAGE_JOYSTICK,
+            input_len: 42,
+            values: vec![ValueCap {
+                page: PAGE_GENERIC,
+                report_id: 1,
+                usage_min: 0x30,
+                usage_max: 0x30,
+                bit_size: 16,
+                report_count: 1,
+                logical_min: 0,
+                logical_max: 65535,
+                ..Default::default()
+            }],
+            buttons: vec![
+                ButtonCap { page: PAGE_BUTTON, report_id: 1, is_range: true, usage_min: 1, usage_max: 128, ..Default::default() },
+                ButtonCap { page: 0x0F, report_id: 2, is_range: false, usage_min: 0x94, usage_max: 0x94, ..Default::default() },
+                ButtonCap { page: 0x0F, report_id: 2, is_range: false, usage_min: 0xA6, usage_max: 0xA6, ..Default::default() },
+                ButtonCap { page: 0x0F, report_id: 2, is_range: false, usage_min: 0xA0, usage_max: 0xA0, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(cap_button_count(&moza_caps), 128);
+        let mut st = State::new(&moza_caps);
+        assert_eq!(st.button_count(), 128);
+        let parser = FakeParser {
+            vals: vec![(PAGE_GENERIC, 0x30, 32768)],
+            scaled: vec![],
+            btns: vec![(PAGE_BUTTON, vec![4]), (0x0F, vec![0xA6, 0xA0])],
+        };
+        decode(&mut st, &parser, &[1, 0, 0, 0]);
+        decode(&mut st, &parser, &[2, 0, 0, 0]);
+        // Only real page 0x09 button 4 is pressed; 0x0F ghost buttons [130, 132] are ignored!
+        assert_eq!(st.pressed(), vec![4]);
+
+        // Real Fanatec ClubSportPedal (0eb7:183b): 12-bit 0..4095 in 16-bit LE fields, report ID 0.
+        let csp_caps = DeviceCaps {
+            usage_page: PAGE_GENERIC,
+            usage: USAGE_JOYSTICK,
+            input_len: 13,
+            values: vec![
+                ValueCap { page: PAGE_GENERIC, report_id: 0, usage_min: 0x30, usage_max: 0x30, bit_size: 16, report_count: 1, logical_min: 0, logical_max: 4095, ..Default::default() },
+                ValueCap { page: PAGE_GENERIC, report_id: 0, usage_min: 0x31, usage_max: 0x31, bit_size: 16, report_count: 1, logical_min: 0, logical_max: 4095, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut csp = State::new(&csp_caps);
+        let csp_parser = FakeParser {
+            vals: vec![(PAGE_GENERIC, 0x30, 3072), (PAGE_GENERIC, 0x31, 1024)],
+            scaled: vec![],
+            btns: vec![],
+        };
+        decode(&mut csp, &csp_parser, &[0; 13]);
+        assert_eq!(csp.axes[0].value, 3072);
+        assert!((csp.axes[0].unit() - 0.75).abs() < 0.01);
+        assert_eq!(csp.axes[1].value, 1024);
+        assert!((csp.axes[1].unit() - 0.25).abs() < 0.01);
     }
 }

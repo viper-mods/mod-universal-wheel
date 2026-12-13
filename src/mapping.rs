@@ -122,6 +122,8 @@ pub enum ShiftPreset {
     CircleSquare = 1,
     /// D-Pad Down = Shift Down, D-Pad Up = Shift Up (matches MT `D-Pad Up / Down` preset).
     DpadUpDown = 2,
+    /// Disabled (do not emit `INPUT_FRONTEND_*` shift/clutch events).
+    Off = 3,
 }
 
 impl ShiftPreset {
@@ -129,6 +131,7 @@ impl ShiftPreset {
         match v {
             1 => Self::CircleSquare,
             2 => Self::DpadUpDown,
+            3 => Self::Off,
             _ => Self::LbRb,
         }
     }
@@ -137,7 +140,8 @@ impl ShiftPreset {
         match self {
             Self::LbRb => Self::CircleSquare,
             Self::CircleSquare => Self::DpadUpDown,
-            Self::DpadUpDown => Self::LbRb,
+            Self::DpadUpDown => Self::Off,
+            Self::Off => Self::LbRb,
         }
     }
 
@@ -146,6 +150,7 @@ impl ShiftPreset {
             Self::LbRb => "LB / RB",
             Self::CircleSquare => "B / X",
             Self::DpadUpDown => "D-Pad U/D",
+            Self::Off => "Off (No MT)",
         }
     }
 }
@@ -446,7 +451,8 @@ impl Config {
         }
     }
 
-    /// Re-samples the current raw value of every bound axis as its neutral resting center/floor.
+    /// Re-samples the current raw value of every bound axis as its neutral resting center/floor,
+    /// and re-detects pedal auto-inversion based on whether rest sits in the lower or upper half.
     pub fn recalibrate_resting_centers(&mut self, devs: &[InputDevice]) -> usize {
         let mut updated = 0;
         for role in AxisRole::ALL {
@@ -455,9 +461,13 @@ impl Config {
                     if let Some(ax) = dev.axis(bind.page, bind.usage) {
                         if ax.seen {
                             bind.rest = ax.raw;
-                            if bind.cal_min >= bind.cal_max {
-                                bind.cal_min = ax.min;
-                                bind.cal_max = ax.max;
+                            let lo = if bind.cal_min < bind.cal_max { bind.cal_min.min(ax.min) } else { ax.min };
+                            let hi = if bind.cal_min < bind.cal_max { bind.cal_max.max(ax.max) } else { ax.max };
+                            bind.cal_min = lo;
+                            bind.cal_max = hi;
+                            if !role.is_bidirectional() && hi > lo {
+                                let mid = lo as i64 + (hi as i64 - lo as i64) / 2;
+                                bind.auto_invert = (ax.raw as i64) > mid;
                             }
                             updated += 1;
                         }
@@ -466,6 +476,50 @@ impl Config {
             }
         }
         updated
+    }
+
+    /// Formats active bindings and key settings for diagnostic logging.
+    pub fn diagnostic_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "  cfg: enabled={} lock={}deg sens={}% dz(s={},t={},b={}) lin={}.{} inv(s={},t={},b={}) combined={} brake_rev={} mt={}",
+            self.enabled,
+            self.steer_lock_deg,
+            self.steer_sens_pct,
+            self.steer_deadzone_pct,
+            self.throttle_deadzone_pct,
+            self.brake_deadzone_pct,
+            self.steer_linearity_tenths / 10,
+            self.steer_linearity_tenths % 10,
+            self.steer_invert,
+            self.throttle_invert,
+            self.brake_invert,
+            self.combined_pedals,
+            self.brake_to_reverse,
+            self.mt_shift_preset.label(),
+        ));
+        for role in AxisRole::ALL {
+            if let Some(b) = &self.axes[role as usize] {
+                lines.push(format!(
+                    "  bind axis {:9}: {} {:02x}:{:02x} ({}) rest={} range={}..{} auto_inv={}",
+                    role.key(),
+                    b.dev.encode(),
+                    b.page,
+                    b.usage,
+                    hid::axis_name(b.page, b.usage),
+                    b.rest,
+                    b.cal_min,
+                    b.cal_max,
+                    b.auto_invert,
+                ));
+            }
+        }
+        for role in ButtonRole::ALL {
+            if let Some(b) = &self.buttons[role as usize] {
+                lines.push(format!("  bind btn  {:11}: {} btn={}", role.key(), b.dev.encode(), b.button));
+            }
+        }
+        lines
     }
 }
 
@@ -756,7 +810,7 @@ pub enum LearnResult {
 }
 
 const LEARN_TIMEOUT_MS: u64 = 10_000;
-const AXIS_DETECT_THRESHOLD: f32 = 0.18;
+const AXIS_DETECT_THRESHOLD: f32 = 0.12;
 const PEDAL_LOCK_SETTLE_MS: u64 = 450;
 
 impl LearnSession {
@@ -927,6 +981,7 @@ mod tests {
                     min: -32768,
                     max: 32767,
                     seen: true,
+                    travel: None,
                 }],
                 button_count: 16,
                 pressed: if paddle_up { alloc::vec![2] } else { Vec::new() },
@@ -949,6 +1004,7 @@ mod tests {
                         min: 0,
                         max: 65535,
                         seen: true,
+                        travel: None,
                     },
                     // Load-cell brake with resting offset at 4200, pressed = 65535
                     AxisSample {
@@ -959,6 +1015,7 @@ mod tests {
                         min: 0,
                         max: 65535,
                         seen: true,
+                        travel: None,
                     },
                     AxisSample {
                         page: hid::PAGE_SIMULATION,
@@ -968,6 +1025,7 @@ mod tests {
                         min: 0,
                         max: 65535,
                         seen: true,
+                        travel: None,
                     },
                 ],
                 button_count: 0,
@@ -1167,5 +1225,61 @@ mod tests {
         assert_eq!(cfg.steer_lock_deg, 540);
         cfg.prev_steer_lock();
         assert_eq!(cfg.steer_lock_deg, 360);
+    }
+
+    #[test]
+    fn fanatec_clubsport_0_4095_pedals_bind_and_recalibrate_clears_stale_auto_invert() {
+        let csp = |x: i32, y: i32| {
+            alloc::vec![InputDevice {
+                key: DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 },
+                name: String::from("ClubSportPedal"),
+                backend: Backend::Hid,
+                tag: String::from("vid_0eb7&pid_183b"),
+                axes: alloc::vec![
+                    AxisSample { page: 0x01, usage: 0x30, name: String::from("X"), raw: x, min: 0, max: 4095, seen: true, travel: Some((0, x)) },
+                    AxisSample { page: 0x01, usage: 0x31, name: String::from("Y"), raw: y, min: 0, max: 4095, seen: true, travel: Some((0, y)) },
+                ],
+                button_count: 0,
+                pressed: Vec::new(),
+                live: true,
+                reports: 100,
+                note: String::new(),
+            }]
+        };
+
+        // Bind throttle on 0..4095 non-inverted Fanatec CSP (rest=0 -> press=4095)
+        let mut learn = LearnSession::start_axis(AxisRole::Throttle, &csp(0, 0), 1000);
+        assert_eq!(learn.step(&csp(2048, 0), 1100), LearnResult::Pending);
+        let thr_bind = match learn.step(&csp(4095, 0), 1600) {
+            LearnResult::BoundAxis(AxisRole::Throttle, b) => b,
+            other => panic!("expected Throttle bind, got {other:?}"),
+        };
+        assert!(!thr_bind.auto_invert);
+        assert_eq!((thr_bind.rest, thr_bind.cal_min, thr_bind.cal_max), (0, 0, 4095));
+
+        // Bind stiff load-cell brake reaching 15% (615/4095 > 12% threshold)
+        let mut learn_b = LearnSession::start_axis(AxisRole::Brake, &csp(0, 0), 2000);
+        assert_eq!(learn_b.step(&csp(0, 615), 2100), LearnResult::Pending);
+        let brk_bind = match learn_b.step(&csp(0, 2048), 2600) {
+            LearnResult::BoundAxis(AxisRole::Brake, b) => b,
+            other => panic!("expected Brake bind, got {other:?}"),
+        };
+        assert!(!brk_bind.auto_invert);
+
+        // If a pedal accidentally had stale auto_invert=true, recalibrating at rest=0 clears auto_invert!
+        let mut cfg = Config::default();
+        cfg.enabled = true;
+        cfg.axes[AxisRole::Throttle as usize] = Some(AxisBind { auto_invert: true, ..thr_bind });
+        cfg.axes[AxisRole::Brake as usize] = Some(brk_bind);
+        assert_eq!(cfg.recalibrate_resting_centers(&csp(0, 0)), 2);
+        assert!(!cfg.axes[AxisRole::Throttle as usize].unwrap().auto_invert);
+        let out_rest = compute(&cfg, &csp(0, 0));
+        assert_eq!(out_rest.throttle, Some(0.0));
+        assert_eq!(out_rest.brake, Some(0.0));
+
+        let out_half = compute(&cfg, &csp(2048, 4095));
+        assert!((out_half.throttle.unwrap() - 0.485).abs() < 0.03);
+        assert!((out_half.brake.unwrap() - 1.0).abs() < 0.01);
+        assert_eq!(ShiftPreset::from_u8(3), ShiftPreset::Off);
     }
 }

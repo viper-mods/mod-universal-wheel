@@ -35,16 +35,18 @@ pub const ID_VEH_HORN: u16 = 177;
 pub const ID_VEH_BOAT_TURN_LR: u16 = 274;
 pub const ID_VEH_BOAT_ACCELERATE: u16 = 277;
 pub const ID_VEH_BOAT_BRAKE: u16 = 280;
-// Manual Transmission controller shift & clutch actions (`INPUT_FRONTEND_*`).
+// Manual Transmission controller shift, clutch & trigger actions (`INPUT_FRONTEND_*`).
 pub const ID_FRONTEND_DOWN: u16 = 380;
 pub const ID_FRONTEND_UP: u16 = 381;
 pub const ID_FRONTEND_CANCEL: u16 = 397; // B / Circle
 pub const ID_FRONTEND_X: u16 = 398;      // X / Square
 pub const ID_FRONTEND_LB: u16 = 400;     // LB / L1
 pub const ID_FRONTEND_RB: u16 = 401;     // RB / R1
+pub const ID_FRONTEND_LT: u16 = 402;     // LT / L2 (MT brake)
+pub const ID_FRONTEND_RT: u16 = 403;     // RT / R2 (MT throttle / free-rev)
 pub const ID_FRONTEND_LS: u16 = 404;     // L3 (MT clutch preset)
 
-pub const SLOT_IDS: [u16; 20] = [
+pub const SLOT_IDS: [u16; 22] = [
     ID_VEH_MOVE_LR,         // 0
     ID_VEH_MOVE_LEFT_ONLY,  // 1
     ID_VEH_MOVE_RIGHT_ONLY, // 2
@@ -65,6 +67,8 @@ pub const SLOT_IDS: [u16; 20] = [
     ID_FRONTEND_UP,         // 17
     ID_FRONTEND_DOWN,       // 18
     ID_FRONTEND_LS,         // 19
+    ID_FRONTEND_LT,         // 20
+    ID_FRONTEND_RT,         // 21
 ];
 
 const SLOTS: usize = SLOT_IDS.len();
@@ -75,20 +79,18 @@ static PAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STATES: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 static VALUES: [AtomicU32; SLOTS] = [const { AtomicU32::new(NONE) }; SLOTS];
 static PAD_MASK: AtomicU32 = AtomicU32::new(0);
+static PAD_STEER: AtomicU32 = AtomicU32::new(NONE);
+static PAD_LT: AtomicU32 = AtomicU32::new(NONE);
+static PAD_RT: AtomicU32 = AtomicU32::new(NONE);
 static HITS_STEER: AtomicU32 = AtomicU32::new(0);
-static HITS_PEDAL: AtomicU32 = AtomicU32::new(0);
+static HITS_THR: AtomicU32 = AtomicU32::new(0);
+static HITS_BRK: AtomicU32 = AtomicU32::new(0);
+static HITS_PAD: AtomicU32 = AtomicU32::new(0);
 
 // CPadDevice bit indices (verified in GTA VI 1.0.2.1 `CPadDevice::Update` `0x007A_4150`).
-const PAD_BIT_DPAD_UP: u32 = 1 << 6;
-const PAD_BIT_DPAD_DOWN: u32 = 1 << 7;
-const PAD_BIT_DPAD_RIGHT: u32 = 1 << 9;
+// Only non-conflicting dedicated bits are written to CPadDevice; driving actions & MT shifts use
+// exact per-action `ActionState_Value` slots so wheel buttons never fire unintended GTA inputs.
 const PAD_BIT_VIEW: u32 = 1 << 5;
-const PAD_BIT_LB: u32 = 1 << 10;
-const PAD_BIT_RB: u32 = 1 << 11;
-const PAD_BIT_B: u32 = 1 << 13;
-const PAD_BIT_X: u32 = 1 << 14;
-const PAD_BIT_L3: u32 = 1 << 2;
-const PAD_BIT_R3: u32 = 1 << 3;
 
 /// Returns `true` for land vehicles & boats (excludes Planes `1`, Helis `5/6`, Blimps `8` so
 /// Universal Wheel & Pedals never interferes with Aircraft Tools).
@@ -106,12 +108,19 @@ pub fn set_active(axes: bool, pad: bool) {
     }
     if !pad {
         PAD_MASK.store(0, Relaxed);
+        PAD_STEER.store(NONE, Relaxed);
+        PAD_LT.store(NONE, Relaxed);
+        PAD_RT.store(NONE, Relaxed);
     }
+}
+
+fn opt_to_bits(v: Option<f32>) -> u32 {
+    v.filter(|x| x.is_finite()).map(f32::to_bits).unwrap_or(NONE)
 }
 
 fn set_slot(slot: usize, v: Option<f32>) {
     if slot < SLOTS {
-        VALUES[slot].store(v.filter(|x| x.is_finite()).map(f32::to_bits).unwrap_or(NONE), Relaxed);
+        VALUES[slot].store(opt_to_bits(v), Relaxed);
     }
 }
 
@@ -121,20 +130,39 @@ pub fn set_state(slot: usize, state: usize) {
     }
 }
 
-#[cfg(feature = "test-hook")]
-pub fn take_hit_counts() -> (u32, u32) {
-    (HITS_STEER.swap(0, Relaxed), HITS_PEDAL.swap(0, Relaxed))
+pub fn take_hit_counts() -> (u32, u32, u32, u32) {
+    (
+        HITS_STEER.swap(0, Relaxed),
+        HITS_THR.swap(0, Relaxed),
+        HITS_BRK.swap(0, Relaxed),
+        HITS_PAD.swap(0, Relaxed),
+    )
 }
 
-/// Pure function mapping computed wheel/pedal outputs into action slot values and digital pad bits.
+/// Complete injection plan: per-action `ActionState_Value` slots + `CPadDevice` analog stick/triggers
+/// + non-conflicting digital pad bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InjectionPlan {
+    pub slots: [Option<f32>; SLOTS],
+    pub pad_mask: u32,
+    pub pad_steer: Option<f32>,
+    pub pad_lt: Option<f32>,
+    pub pad_rt: Option<f32>,
+}
+
+/// Pure function mapping computed wheel/pedal outputs into action slot values, `CPadDevice` analog
+/// triggers/stick, and non-conflicting digital pad bits.
 pub fn compute_injection_plan(
     out: &DrivingOutputs,
     brake_to_reverse: bool,
     fwd_speed_ms: f32,
     mt_preset: ShiftPreset,
-) -> ([Option<f32>; SLOTS], u32) {
+) -> InjectionPlan {
     let mut vals = [None; SLOTS];
     let mut pad = 0u32;
+    let mut pad_steer = None;
+    let mut pad_lt = None;
+    let mut pad_rt = None;
 
     if let Some(s) = out.steer {
         let s = s.clamp(-1.0, 1.0);
@@ -142,12 +170,15 @@ pub fn compute_injection_plan(
         vals[1] = Some((-s).max(0.0));
         vals[2] = Some(s.max(0.0));
         vals[10] = Some(s);
+        pad_steer = Some(s);
     }
 
     if let Some(t) = out.throttle {
         let t = t.clamp(0.0, 1.0);
         vals[3] = Some(t);
         vals[11] = Some(t);
+        vals[21] = Some(t); // INPUT_FRONTEND_RT (Manual Transmission free-rev & throttle)
+        pad_rt = Some(t);   // CPadDevice analog[1] (RT)
     }
 
     let mut extra_hb: f32 = 0.0;
@@ -157,90 +188,89 @@ pub fn compute_injection_plan(
             // Hold vehicle stopped via handbrake instead of shifting into GTA auto-reverse.
             vals[4] = Some(0.0);
             vals[12] = Some(0.0);
+            vals[20] = Some(0.0);
+            pad_lt = Some(0.0);
             extra_hb = b;
         } else {
             vals[4] = Some(b);
             vals[12] = Some(b);
+            vals[20] = Some(b); // INPUT_FRONTEND_LT (Manual Transmission brake)
+            pad_lt = Some(b);   // CPadDevice analog[0] (LT)
         }
     }
 
+    // Exact per-action injection (NO physical RB/LB/L3/R3/D-Pad bits on CPadDevice!) so mapped
+    // wheel buttons NEVER trigger conflicting GTA VI actions (drive-by aim/shoot, handbrake, horn,
+    // cinematic cam, phone, weapon wheel) or unwanted Manual Transmission gear shifts!
     let hb = out.handbrake.map(|v| v.clamp(0.0, 1.0)).unwrap_or(0.0).max(extra_hb);
     if out.handbrake.is_some() || extra_hb > 0.0 {
         vals[5] = Some(hb);
-        if hb > 0.5 {
-            pad |= PAD_BIT_RB;
-        }
     }
 
     if out.btn(ButtonRole::Horn) {
         vals[6] = Some(1.0);
-        pad |= PAD_BIT_L3;
     }
     if out.btn(ButtonRole::Headlights) {
         vals[7] = Some(1.0);
-        pad |= PAD_BIT_DPAD_RIGHT;
     }
     if out.btn(ButtonRole::LookBehind) {
         vals[8] = Some(1.0);
-        pad |= PAD_BIT_R3;
     }
     if out.btn(ButtonRole::Camera) {
         vals[9] = Some(1.0);
         pad |= PAD_BIT_VIEW;
     }
 
-    // Manual Transmission paddle shift mapping (follows MT's exact controller preset).
+    // Manual Transmission paddle shift & clutch mapping via dedicated `INPUT_FRONTEND_*` slots ONLY
+    // (zero `CPadDevice` button bits -> zero conflict with GTA VI driving controls!).
     let up = out.btn(ButtonRole::ShiftUp);
     let dn = out.btn(ButtonRole::ShiftDown);
     match mt_preset {
         ShiftPreset::LbRb => {
             if up {
                 vals[14] = Some(1.0);
-                pad |= PAD_BIT_RB;
             }
             if dn {
                 vals[13] = Some(1.0);
-                pad |= PAD_BIT_LB;
             }
         }
         ShiftPreset::CircleSquare => {
             if up {
                 vals[15] = Some(1.0);
-                pad |= PAD_BIT_B;
             }
             if dn {
                 vals[16] = Some(1.0);
-                pad |= PAD_BIT_X;
             }
         }
         ShiftPreset::DpadUpDown => {
             if up {
                 vals[17] = Some(1.0);
-                pad |= PAD_BIT_DPAD_UP;
             }
             if dn {
                 vals[18] = Some(1.0);
-                pad |= PAD_BIT_DPAD_DOWN;
             }
         }
+        ShiftPreset::Off => {}
     }
 
-    // Clutch pedal (>35% depressed) drives `INPUT_FRONTEND_LS` + `L3` (Manual Transmission L3 Clutch preset).
-    if out.clutch.unwrap_or(0.0) > 0.35 {
+    // Clutch pedal (>35% depressed) drives `INPUT_FRONTEND_LS` ONLY (never blasts GTA's L3 horn!).
+    if mt_preset != ShiftPreset::Off && out.clutch.unwrap_or(0.0) > 0.35 {
         vals[19] = Some(1.0);
-        pad |= PAD_BIT_L3;
     }
 
-    (vals, pad)
+    InjectionPlan { slots: vals, pad_mask: pad, pad_steer, pad_lt, pad_rt }
 }
 
 /// Publishes live driving outputs to the hook atomics.
 pub fn publish(out: &DrivingOutputs, brake_to_reverse: bool, fwd_speed_ms: f32, mt_preset: ShiftPreset) {
-    let (vals, pad) = compute_injection_plan(out, brake_to_reverse, fwd_speed_ms, mt_preset);
-    for (i, v) in vals.iter().enumerate() {
+    let plan = compute_injection_plan(out, brake_to_reverse, fwd_speed_ms, mt_preset);
+    for (i, v) in plan.slots.iter().enumerate() {
         set_slot(i, *v);
     }
-    PAD_MASK.store(pad, Relaxed);
+    PAD_MASK.store(plan.pad_mask, Relaxed);
+    PAD_STEER.store(opt_to_bits(plan.pad_steer), Relaxed);
+    PAD_LT.store(opt_to_bits(plan.pad_lt), Relaxed);
+    PAD_RT.store(opt_to_bits(plan.pad_rt), Relaxed);
 }
 
 #[inline]
@@ -294,7 +324,8 @@ mod imp {
     const PAD_USER: usize = 0x2C;
     const PAD_BUTTONS: usize = 0x30;
     const PAD_PREV_BUTTONS: usize = 0x34;
-    const PAD_ANALOG: usize = 0x48;
+    const PAD_LS_X: usize = 0x38;
+    const PAD_ANALOG: usize = 0x48; // analog[0] = LT (+0x48), analog[1] = RT (+0x4C)
     const PAD_CONNECTED: usize = 0x45C;
     const PAD_RAW_BUTTONS: usize = 0x4A8;
 
@@ -318,8 +349,10 @@ mod imp {
                     if swapped {
                         if i == 0 || i == 10 {
                             HITS_STEER.fetch_add(1, Relaxed);
-                        } else if i == 3 || i == 4 || i == 11 || i == 12 {
-                            HITS_PEDAL.fetch_add(1, Relaxed);
+                        } else if i == 3 || i == 11 || i == 21 {
+                            HITS_THR.fetch_add(1, Relaxed);
+                        } else if i == 4 || i == 12 || i == 20 {
+                            HITS_BRK.fetch_add(1, Relaxed);
                         }
                     }
                     break;
@@ -336,6 +369,47 @@ mod imp {
         if pad.is_null() || pad.add(PAD_USER).cast::<i32>().read_unaligned() != 0 {
             return;
         }
+        let analog = pad.add(PAD_ANALOG).cast::<f32>();
+        if PAD_ACTIVE.load(Relaxed) {
+            let mut touched = false;
+            let s_bits = PAD_STEER.load(Relaxed);
+            if s_bits != NONE {
+                let s = f32::from_bits(s_bits);
+                if fabs(s) > 0.001 {
+                    let ls_x = pad.add(PAD_LS_X).cast::<f32>();
+                    let (out, sw) = mix(ls_x.read_unaligned(), Some(s));
+                    if sw {
+                        ls_x.write_unaligned(out);
+                        touched = true;
+                    }
+                }
+            }
+            let lt_bits = PAD_LT.load(Relaxed);
+            if lt_bits != NONE {
+                let lt = f32::from_bits(lt_bits);
+                if lt > 0.001 {
+                    let cur = analog.add(0).read();
+                    if lt >= cur {
+                        analog.add(0).write(lt);
+                        touched = true;
+                    }
+                }
+            }
+            let rt_bits = PAD_RT.load(Relaxed);
+            if rt_bits != NONE {
+                let rt = f32::from_bits(rt_bits);
+                if rt > 0.001 {
+                    let cur = analog.add(1).read();
+                    if rt >= cur {
+                        analog.add(1).write(rt);
+                        touched = true;
+                    }
+                }
+            }
+            if touched {
+                HITS_PAD.fetch_add(1, Relaxed);
+            }
+        }
         let mask = if PAD_ACTIVE.load(Relaxed) { PAD_MASK.load(Relaxed) & 0xFFFF } else { 0 };
         let last = LAST_PAD.swap(mask, Relaxed);
         if mask == 0 && last == 0 {
@@ -343,7 +417,6 @@ mod imp {
         }
         let b = pad.add(PAD_BUTTONS).cast::<u32>();
         let prev = pad.add(PAD_PREV_BUTTONS).cast::<u32>();
-        let analog = pad.add(PAD_ANALOG).cast::<f32>();
         if (last & !3) != 0 {
             prev.write(prev.read() | (last & !3));
         }
@@ -546,18 +619,31 @@ mod tests {
             buttons: 1 << (ButtonRole::ShiftUp as u32),
         };
         // Stopped (0.1 m/s) with brake_to_reverse = false -> brake=0, handbrake=0.8
-        let (vals, pad) = compute_injection_plan(&out, false, 0.1, ShiftPreset::LbRb);
-        assert_eq!(vals[4], Some(0.0));
-        assert_eq!(vals[5], Some(0.8));
-        assert_eq!(vals[14], Some(1.0)); // RB Shift Up
-        assert_eq!(vals[19], Some(1.0)); // L3 Clutch
-        assert!(pad & PAD_BIT_RB != 0);
-        assert!(pad & PAD_BIT_L3 != 0);
+        // ShiftUp & Clutch emit ONLY INPUT_FRONTEND_* slots (zero conflicting CPadDevice bits!).
+        let plan = compute_injection_plan(&out, false, 0.1, ShiftPreset::LbRb);
+        assert_eq!(plan.slots[4], Some(0.0));
+        assert_eq!(plan.slots[5], Some(0.8));
+        assert_eq!(plan.slots[14], Some(1.0)); // INPUT_FRONTEND_RB Shift Up
+        assert_eq!(plan.slots[19], Some(1.0)); // INPUT_FRONTEND_LS Clutch
+        assert_eq!(plan.slots[21], Some(0.0)); // INPUT_FRONTEND_RT
+        assert_eq!(plan.pad_lt, Some(0.0));
+        assert_eq!(plan.pad_rt, Some(0.0));
+        assert_eq!(plan.pad_steer, Some(0.25));
+        assert_eq!(plan.pad_mask, 0, "ShiftUp/Clutch/Handbrake must never set conflicting CPadDevice bits");
 
-        // Rolling (12.0 m/s) with brake_to_reverse = false -> normal brake=0.8
-        let (vals_fast, _) = compute_injection_plan(&out, false, 12.0, ShiftPreset::CircleSquare);
-        assert_eq!(vals_fast[4], Some(0.8));
-        assert_eq!(vals_fast[15], Some(1.0)); // B/Circle Shift Up
+        // Rolling (12.0 m/s) with brake_to_reverse = false -> normal brake=0.8 on both ActionState and CPadDevice LT
+        let plan_fast = compute_injection_plan(&out, false, 12.0, ShiftPreset::CircleSquare);
+        assert_eq!(plan_fast.slots[4], Some(0.8));
+        assert_eq!(plan_fast.slots[20], Some(0.8));
+        assert_eq!(plan_fast.pad_lt, Some(0.8));
+        assert_eq!(plan_fast.slots[15], Some(1.0)); // B/Circle Shift Up
+        assert_eq!(plan_fast.pad_mask, 0);
+
+        // ShiftPreset::Off suppresses MT shift & clutch slots cleanly
+        let plan_off = compute_injection_plan(&out, true, 0.0, ShiftPreset::Off);
+        assert_eq!(plan_off.slots[13], None);
+        assert_eq!(plan_off.slots[14], None);
+        assert_eq!(plan_off.slots[19], None);
     }
 
     #[test]

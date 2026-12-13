@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.1
+
+- **Dual-Path Analog Pedals (`ActionState_Value` + `CPadDevice` `RT`/`LT`/`LS_X` + `INPUT_FRONTEND_RT`/`LT`):**
+  - Injects Throttle and Brake simultaneously into GTA VI's `ActionState_Value` slots (`INPUT_VEH_ACCELERATE`/`BRAKE`, `INPUT_VEH_BOAT_ACCELERATE`/`BRAKE`, `INPUT_FRONTEND_RT`/`LT`) and `CPadDevice::Update` analog triggers (`analog[1]` RT / `analog[0]` LT) + steering (`LS_X`) — fixing pedal compatibility on Vodka and when running alongside Manual Transmission (which disables `INPUT_VEH_ACCELERATE` while reading `INPUT_FRONTEND_RT` / `RT`).
+- **Fixed MOZA R9 Ghost Buttons & Wheel Button Conflicts:**
+  - Filtered HID button enumeration strictly to Usage Page `0x09` (Button), eliminating MOZA R9 Base's permanently-asserted Usage Page `0x0F` FFB/PID status flags (`[130, 132]`).
+  - Removed physical `CPadDevice` `RB`/`LB`/`B`/`X`/`D-Pad`/`L3`/`R3` writes from Shift Up/Down, Clutch, Handbrake, Horn, Headlights, and Look Behind — each button now injects only its exact dedicated GTA VI / `INPUT_FRONTEND_*` action slot so wheel paddles & buttons never trigger unintended handbrake, drive-by shoot, horn, phone, or camera actions.
+  - Added **Off (No MT)** option to the Manual Transmission Paddle Preset selector (both in-game menu and Launcher UI).
+- **Improved Fanatec / Load-Cell Pedal Calibration & Diagnostics:**
+  - Lowered Move-to-Bind axis detection threshold to `12%` (better load-cell brake detection), bumped HID overlapped report drain cap to `128` per poll, fixed **Re-Calibrate Resting Centers** to also re-detect pedal auto-inversion, and added per-binding logs, observed axis `travel=lo..hi`, HID `last_error`, and live driving telemetry to `viper_universal_wheel.log`.
+
 ## v0.1.0
 
 - **Initial release of Universal Wheel & Pedals (`viper_universal_wheel.dll`).**

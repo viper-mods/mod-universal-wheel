@@ -61,6 +61,7 @@ pub struct AxisSample {
     pub min: i32,
     pub max: i32,
     pub seen: bool,
+    pub travel: Option<(i32, i32)>,
 }
 
 impl AxisSample {
@@ -160,6 +161,7 @@ pub fn merge_devices(hid_devs: &[hid::Device], winmm_devs: &[winmm::Reading]) ->
                 min: a.min,
                 max: a.max,
                 seen: a.seen,
+                travel: a.travel,
             })
             .collect();
         out.push(InputDevice {
@@ -196,6 +198,7 @@ pub fn merge_devices(hid_devs: &[hid::Device], winmm_devs: &[winmm::Reading]) ->
                 min: lo as i32,
                 max: hi as i32,
                 seen: true,
+                travel: None,
             });
         }
         let pressed: Vec<u32> = (0..32)
@@ -278,8 +281,12 @@ pub fn format_diagnostic_snapshot(devs: &[InputDevice], hid_raw: &[hid::Device],
             d.pressed
         ));
         for a in &d.axes {
+            let tr = match a.travel {
+                Some((lo, hi)) => format!(" travel={lo}..{hi}"),
+                None => String::new(),
+            };
             lines.push(format!(
-                "      axis {:02x}:{:02x} ({}) raw={} range={}..{} unit={:.3} seen={}",
+                "      axis {:02x}:{:02x} ({}) raw={} range={}..{} unit={:.3} seen={}{tr}",
                 a.page,
                 a.usage,
                 a.name,
@@ -292,8 +299,12 @@ pub fn format_diagnostic_snapshot(devs: &[InputDevice], hid_raw: &[hid::Device],
         }
     }
     for d in hid_raw {
+        let err_s = match d.state.last_error {
+            Some(e) => format!(" err=0x{e:08x}"),
+            None => String::new(),
+        };
         lines.push(format!(
-            "  HID raw {:04x}:{:04x} '{}' mode={} reports={} last=[{}]",
+            "  HID raw {:04x}:{:04x} '{}' mode={} reports={}{err_s} last=[{}]",
             d.vid,
             d.pid,
             d.label(),
@@ -423,6 +434,7 @@ mod tests {
                 min: -32768,
                 max: 32767,
                 seen: true,
+                travel: Some((-1024, 1024)),
             }],
             button_count: 16,
             pressed: alloc::vec![2],

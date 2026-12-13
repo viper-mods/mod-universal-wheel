@@ -24,8 +24,13 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.0";
+const MOD_VERSION: &str = "0.1.1";
 const TICK_MS: u64 = 80;
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+static WAS_DRIVING: AtomicBool = AtomicBool::new(false);
+static DRIVE_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_DRIVE_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 fn load_config(g: &Game<'_>, m_settings: &[(String, String)]) -> Config {
     let mut cfg = Config::default();
@@ -110,6 +115,7 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     // Active ONLY when the player is driving (driver seat) a land vehicle or boat (NOT aircraft!).
     let mut active_driving = false;
     let mut fwd_speed = 0.0f32;
+    let mut active_vtype = 0u8;
     if let Ok(player) = g.player() {
         if let Ok(Some(veh)) = player.vehicle() {
             let is_driver = veh
@@ -123,6 +129,7 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                 let vtype = inject::vehicle_type(addr).unwrap_or(0);
                 if inject::is_driving_vehicle_type(vtype) {
                     active_driving = true;
+                    active_vtype = vtype;
                     if let (Ok(vel), Ok([_, fwd, _])) = (veh.velocity(), veh.basis()) {
                         fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
                     }
@@ -136,7 +143,38 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
         let (axes_ok, pad_ok) = inject::installed();
         worker::set_driving_state(true, fwd_speed);
         inject::set_active(axes_ok, pad_ok);
+        if !WAS_DRIVING.swap(true, Ordering::Relaxed) {
+            DRIVE_LOG_COUNT.store(0, Ordering::Relaxed);
+            LAST_DRIVE_LOG_MS.store(0, Ordering::Relaxed);
+            viper::log!(
+                "universal-wheel: driving active (vtype={active_vtype}, hooks=axes:{axes_ok}/pad:{pad_ok})"
+            );
+        }
+        #[cfg(not(feature = "test-hook"))]
+        {
+            let cnt = DRIVE_LOG_COUNT.load(Ordering::Relaxed);
+            let last = LAST_DRIVE_LOG_MS.load(Ordering::Relaxed);
+            if cnt < 5 && now.saturating_sub(last) >= 2000 {
+                DRIVE_LOG_COUNT.store(cnt + 1, Ordering::Relaxed);
+                LAST_DRIVE_LOG_MS.store(now, Ordering::Relaxed);
+                let (hs, ht, hb, hp) = inject::take_hit_counts();
+                let out = worker::latest_outputs();
+                viper::log!(
+                    "universal-wheel: drive s={:.2?} t={:.2?} b={:.2?} c={:.2?} hb={:.2?} btns=0x{:02x} | hits(s={hs},t={ht},b={hb},pad={hp}) fwd={:.1}",
+                    out.steer,
+                    out.throttle,
+                    out.brake,
+                    out.clutch,
+                    out.handbrake,
+                    out.buttons,
+                    fwd_speed
+                );
+            }
+        }
     } else {
+        if WAS_DRIVING.swap(false, Ordering::Relaxed) {
+            viper::log!("universal-wheel: driving inactive (yielding controls)");
+        }
         worker::set_driving_state(false, 0.0);
         inject::set_active(false, false);
     }
@@ -197,124 +235,181 @@ mod test_hook {
     use super::*;
     use crate::devices::{AxisSample, Backend, DeviceKey, InputDevice};
     use crate::mapping::{AxisBind, AxisRole, ButtonBind, ButtonRole};
-    use core::sync::atomic::{AtomicU64, Ordering};
 
     static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    static DRIVE_START_MS: AtomicU64 = AtomicU64::new(0);
 
-    pub fn seed_synthetic(state: &Rc<RefCell<WheelState>>, g: &Game<'_>) {
-        let devs = alloc::vec![
+    fn make_devs(steer_raw: i32, gas_raw: i32, brk_raw: i32, btn_pressed: &[u32]) -> Vec<InputDevice> {
+        alloc::vec![
             InputDevice {
-                key: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 },
+                key: DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 },
                 name: String::from("MOZA R9 Base"),
                 backend: Backend::Hid,
-                tag: String::from("vid_346e&pid_0004"),
+                tag: String::from("vid_346e&pid_0002&mi_02"),
                 axes: alloc::vec![AxisSample {
                     page: hid::PAGE_GENERIC,
                     usage: 0x30,
                     name: String::from("X"),
-                    raw: 16384, // Right turn
-                    min: -32768,
-                    max: 32767,
+                    raw: steer_raw, // 0..65535 (center 32768)
+                    min: 0,
+                    max: 65535,
                     seen: true,
+                    travel: Some((0, 65535)),
                 }],
-                button_count: 16,
-                pressed: alloc::vec![],
+                button_count: 128,
+                pressed: btn_pressed.to_vec(),
                 live: true,
-                reports: 1,
+                reports: 10,
                 note: String::from("synthetic"),
             },
             InputDevice {
                 key: DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 },
-                name: String::from("Fanatec ClubSport Pedals V3"),
+                name: String::from("ClubSportPedal"),
                 backend: Backend::Hid,
                 tag: String::from("vid_0eb7&pid_183b"),
                 axes: alloc::vec![
-                    // Inverted gas pedal pressed ~80%
+                    // Real Fanatec ClubSportPedal 0..4095 (0 = released, 4095 = full press)
+                    AxisSample {
+                        page: hid::PAGE_GENERIC,
+                        usage: 0x30,
+                        name: String::from("X"),
+                        raw: gas_raw,
+                        min: 0,
+                        max: 4095,
+                        seen: true,
+                        travel: Some((0, gas_raw)),
+                    },
                     AxisSample {
                         page: hid::PAGE_GENERIC,
                         usage: 0x31,
                         name: String::from("Y"),
-                        raw: 13107,
+                        raw: brk_raw,
                         min: 0,
-                        max: 65535,
+                        max: 4095,
                         seen: true,
-                    },
-                    // Brake at rest
-                    AxisSample {
-                        page: hid::PAGE_GENERIC,
-                        usage: 0x32,
-                        name: String::from("Z"),
-                        raw: 4200,
-                        min: 0,
-                        max: 65535,
-                        seen: true,
+                        travel: Some((0, brk_raw)),
                     },
                 ],
                 button_count: 0,
                 pressed: alloc::vec![],
                 live: true,
-                reports: 1,
+                reports: 100,
                 note: String::from("synthetic"),
             },
-        ];
-        worker::set_synthetic_devices(devs);
+        ]
+    }
+
+    pub fn seed_synthetic(state: &Rc<RefCell<WheelState>>, g: &Game<'_>) {
+        worker::set_synthetic_devices(make_devs(32768, 0, 0, &[]));
         let mut st = state.borrow_mut();
         st.cfg.enabled = true;
         st.cfg.axes[AxisRole::Steering as usize] = Some(AxisBind {
-            dev: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 },
+            dev: DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 },
             page: 0x01,
             usage: 0x30,
-            rest: 0,
-            cal_min: -32768,
-            cal_max: 32767,
+            rest: 32768,
+            cal_min: 0,
+            cal_max: 65535,
             auto_invert: false,
         });
         st.cfg.axes[AxisRole::Throttle as usize] = Some(AxisBind {
             dev: DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 },
             page: 0x01,
-            usage: 0x31,
-            rest: 65535,
+            usage: 0x30,
+            rest: 0,
             cal_min: 0,
-            cal_max: 65535,
-            auto_invert: true,
+            cal_max: 4095,
+            auto_invert: false,
         });
         st.cfg.axes[AxisRole::Brake as usize] = Some(AxisBind {
             dev: DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 },
             page: 0x01,
-            usage: 0x32,
-            rest: 4200,
-            cal_min: 4200,
-            cal_max: 65535,
+            usage: 0x31,
+            rest: 0,
+            cal_min: 0,
+            cal_max: 4095,
             auto_invert: false,
         });
-        st.cfg.buttons[ButtonRole::Horn as usize] = Some(ButtonBind {
-            dev: DeviceKey { vid: 0x346E, pid: 0x0004, occ: 0 },
+        st.cfg.buttons[ButtonRole::ShiftUp as usize] = Some(ButtonBind {
+            dev: DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 },
             button: 1,
+        });
+        st.cfg.buttons[ButtonRole::Horn as usize] = Some(ButtonBind {
+            dev: DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 },
+            button: 2,
         });
         let cfg_copy = st.cfg.clone();
         drop(st);
         worker::publish_config(&cfg_copy);
         let _ = g;
-        viper::log!("universal-wheel: test-hook synthetic Moza + Fanatec active");
+        viper::log!("universal-wheel: test-hook synthetic MOZA R9 (0..65535) + Fanatec CSP (0..4095) active");
     }
 
     pub fn tick_log(g: &Game<'_>) {
         let now = g.now_ms();
+        let in_car = if let Ok(p) = g.player() {
+            if let Ok(Some(v)) = p.vehicle() {
+                inject::is_driving_vehicle_type(inject::vehicle_type(v.entity().address()).unwrap_or(0))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let phase = if in_car {
+            let start = DRIVE_START_MS.load(Ordering::Relaxed);
+            let start = if start == 0 {
+                DRIVE_START_MS.store(now, Ordering::Relaxed);
+                now
+            } else {
+                start
+            };
+            let elapsed = now.saturating_sub(start);
+            if elapsed < 5000 {
+                // Phase 1: THROTTLE-ONLY (Steer=0, Fanatec Gas=85%, Brake=0%)
+                worker::set_synthetic_devices(make_devs(32768, 3480, 0, &[]));
+                "THROTTLE_ONLY"
+            } else if elapsed < 11000 {
+                // Phase 2: BRAKE/REVERSE-ONLY (Steer=0, Fanatec Gas=0%, Brake=95%)
+                worker::set_synthetic_devices(make_devs(32768, 0, 3890, &[]));
+                "BRAKE_ONLY"
+            } else if elapsed < 16000 {
+                // Phase 3: STEER-RIGHT + LIGHT GAS + SHIFT_UP (verify steering & zero conflict!)
+                worker::set_synthetic_devices(make_devs(49152, 2400, 0, &[1]));
+                "STEER_AND_BTN"
+            } else {
+                worker::set_synthetic_devices(make_devs(32768, 0, 0, &[]));
+                "IDLE"
+            }
+        } else {
+            DRIVE_START_MS.store(0, Ordering::Relaxed);
+            worker::set_synthetic_devices(make_devs(32768, 0, 0, &[]));
+            "ON_FOOT_OR_AIR"
+        };
+
         let prev = LAST_LOG_MS.load(Ordering::Relaxed);
         if now.saturating_sub(prev) < 1000 {
             return;
         }
         LAST_LOG_MS.store(now, Ordering::Relaxed);
-        let (hs, hp) = inject::take_hit_counts();
+        let (hs, ht, hb, hp) = inject::take_hit_counts();
         let out = worker::latest_outputs();
+        let mut fwd_spd = 0.0f32;
+        if let Ok(p) = g.player() {
+            if let Ok(Some(v)) = p.vehicle() {
+                if let (Ok(vel), Ok([_, fwd, _])) = (v.velocity(), v.basis()) {
+                    fwd_spd = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
+                }
+            }
+        }
         viper::log!(
-            "universal-wheel: test diag polls={} hits(steer={},pedal={}) out=(s={:?},t={:?},b={:?})",
+            "universal-wheel: test phase={phase} polls={} fwd_spd={fwd_spd:.2} hits(s={hs},t={ht},b={hb},pad={hp}) out=(s={:.2?},t={:.2?},b={:.2?},btns=0x{:x})",
             worker::poll_count(),
-            hs,
-            hp,
             out.steer,
             out.throttle,
-            out.brake
+            out.brake,
+            out.buttons
         );
     }
 }

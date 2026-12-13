@@ -28,3 +28,7 @@ The DLL is `target/x86_64-pc-windows-msvc/release/viper_universal_wheel.dll`.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **HUC Tonton** (`@raemile`, [Discord](https://discord.com/users/386237165224329220)) — original multi-device wheel & pedals request

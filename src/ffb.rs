@@ -1,0 +1,1690 @@
+//! Universal DirectInput8 Force Feedback (`dinput8.dll` dynamically loaded via PEB/`LoadLibraryW`,
+//! zero static PE imports) for Moza, Fanatec, Logitech, Thrustmaster, Simagic, and any DirectInput
+//! PID force-feedback wheelbase.
+//!
+//! Architecture:
+//! - Pure `no_std` physics-driven FFB force synthesizer (`FfbEngine::step`) combining:
+//!   1. Speed-sensitive self-aligning centering torque (soft-saturated pneumatic trail feel).
+//!   2. Lateral-velocity / slip drift counter-steer pull (naturally steers into oversteer).
+//!   3. Procedural steering-velocity damper (suppresses Direct Drive hands-off oscillation).
+//!   4. Road-surface / curb / off-road suspension rumble oscillation.
+//!   5. Collision & hard-landing delta-V transient impact jolts.
+//!   6. Interactive `Test FFB Pulse` waveform for in-menu verification.
+//! - Single continuously updated `GUID_ConstantForce` effect on the device's FFB actuator axis
+//!   (`DIJOFS_X` or discovered `DIDOI_FFACTUATOR` axis) — the universally supported DirectInput8
+//!   effect across Moza Pit House, Fanatec, Logitech G HUB/LGS, Thrustmaster, and Simagic.
+//! - Ironclad safety zeroing: immediately zeros (`lMagnitude = 0`) and calls `Stop()` whenever
+//!   not driving, when any menu is open, when FFB is disabled, or on unload.
+
+#![cfg_attr(not(all(target_os = "windows", target_arch = "x86_64")), allow(dead_code))]
+
+use alloc::format;
+use alloc::string::String;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::*};
+
+use crate::devices::DeviceKey;
+use crate::mapping::Config;
+
+/// Maximum DirectInput8 constant-force magnitude (`DI_FFNOMINALMAX`).
+pub const DI_FFNOMINALMAX: i32 = 10_000;
+/// Duration of the in-menu `Test FFB Pulse` waveform (milliseconds).
+pub const TEST_PULSE_MS: u64 = 900;
+
+/// Live vehicle telemetry sampled on the game thread and consumed by the background FFB loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Telemetry {
+    /// True only while driving a land vehicle or boat with no menu open.
+    pub driving: bool,
+    /// True when driving a boat (lighter water resistance, gentle wave texture).
+    pub is_boat: bool,
+    /// Total vehicle speed (m/s).
+    pub speed_ms: f32,
+    /// Signed forward velocity along vehicle forward basis (m/s).
+    pub fwd_speed_ms: f32,
+    /// Signed lateral velocity along vehicle right basis (m/s; positive = sliding right).
+    pub lat_speed_ms: f32,
+    /// Signed vertical velocity (m/s).
+    pub vert_speed_ms: f32,
+    /// Change in forward velocity since previous telemetry sample (m/s).
+    pub dv_fwd: f32,
+    /// Change in lateral velocity since previous telemetry sample (m/s).
+    pub dv_lat: f32,
+    /// Change in vertical velocity since previous telemetry sample (m/s).
+    pub dv_vert: f32,
+    /// True when vehicle appears airborne / unloaded off ground.
+    pub airborne: bool,
+    /// Monotonic counter incremented on each fresh game-thread telemetry sample.
+    pub seq: u32,
+}
+
+/// FFB configuration slice extracted from [`Config`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FfbSettings {
+    pub enabled: bool,
+    pub strength_pct: u8,
+    pub centering_pct: u8,
+    pub rumble_pct: u8,
+    pub impact_pct: u8,
+    pub invert: bool,
+}
+
+impl FfbSettings {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            enabled: cfg.ffb_enabled,
+            strength_pct: cfg.ffb_strength_pct.min(100),
+            centering_pct: cfg.ffb_centering_pct.min(100),
+            rumble_pct: cfg.ffb_rumble_pct.min(100),
+            impact_pct: cfg.ffb_impact_pct.min(100),
+            invert: cfg.ffb_invert,
+        }
+    }
+}
+
+/// Breakdown of one FFB physics step (for diagnostics & unit tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FfbOutput {
+    /// Final clamped DirectInput magnitude in `[-10_000, +10_000]`.
+    pub magnitude: i32,
+    /// Normalized force before master gain / clamping.
+    pub centering: f32,
+    pub counter_steer: f32,
+    pub damper: f32,
+    pub rumble: f32,
+    pub impact: f32,
+    /// True if effect should be running; false if effect should be zeroed & stopped.
+    pub active: bool,
+}
+
+/// Stateful pure-Rust FFB synthesizer (runs on the background worker thread at up to 250 Hz).
+pub struct FfbEngine {
+    prev_wheel: f32,
+    wheel_vel: f32,
+    rumble_phase: f32,
+    rumble_env: f32,
+    impact_amp: f32,
+    impact_sign: f32,
+    impact_elapsed_s: f32,
+    impact_alt: bool,
+    last_telem_seq: u32,
+    smoothed_force: f32,
+    test_pulse_remaining_s: f32,
+    test_pulse_elapsed_s: f32,
+}
+
+impl Default for FfbEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FfbEngine {
+    pub const fn new() -> Self {
+        Self {
+            prev_wheel: 0.0,
+            wheel_vel: 0.0,
+            rumble_phase: 0.0,
+            rumble_env: 0.0,
+            impact_amp: 0.0,
+            impact_sign: 1.0,
+            impact_elapsed_s: 10.0,
+            impact_alt: false,
+            last_telem_seq: 0,
+            smoothed_force: 0.0,
+            test_pulse_remaining_s: 0.0,
+            test_pulse_elapsed_s: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.wheel_vel = 0.0;
+        self.rumble_env = 0.0;
+        self.impact_amp = 0.0;
+        self.impact_elapsed_s = 10.0;
+        self.smoothed_force = 0.0;
+    }
+
+    pub fn trigger_test_pulse(&mut self) {
+        self.test_pulse_remaining_s = TEST_PULSE_MS as f32 / 1000.0;
+        self.test_pulse_elapsed_s = 0.0;
+    }
+
+    pub fn test_pulse_active(&self) -> bool {
+        self.test_pulse_remaining_s > 0.0
+    }
+
+    /// Computes one FFB step given current settings, telemetry, physical wheel position
+    /// (`-1.0..=+1.0`, `0.0` if unbound), and elapsed step `dt_s` (seconds).
+    pub fn step(
+        &mut self,
+        cfg: FfbSettings,
+        telem: &Telemetry,
+        wheel_pos: f32,
+        dt_s: f32,
+    ) -> FfbOutput {
+        let dt = if dt_s.is_finite() { dt_s.clamp(0.001, 0.1) } else { 0.016 };
+        let wheel = if wheel_pos.is_finite() { wheel_pos.clamp(-1.0, 1.0) } else { 0.0 };
+
+        // Track smoothed steering angular velocity for DD anti-oscillation damping.
+        let raw_vel = (wheel - self.prev_wheel) / dt;
+        self.prev_wheel = wheel;
+        let vel_alpha = (dt * 24.0).clamp(0.05, 0.6);
+        self.wheel_vel += (raw_vel.clamp(-12.0, 12.0) - self.wheel_vel) * vel_alpha;
+
+        let master = (cfg.strength_pct as f32 / 100.0).clamp(0.0, 1.0);
+
+        // In-menu Test FFB Pulse runs even when not driving (so users can verify FFB in the menu).
+        if self.test_pulse_remaining_s > 0.0 {
+            self.test_pulse_elapsed_s += dt;
+            self.test_pulse_remaining_s = (self.test_pulse_remaining_s - dt).max(0.0);
+            if !cfg.enabled || master <= 0.001 {
+                self.test_pulse_remaining_s = 0.0;
+                return FfbOutput::default();
+            }
+            let t = self.test_pulse_elapsed_s;
+            let dur = TEST_PULSE_MS as f32 / 1000.0;
+            // Clean 1-cycle sine envelope: gentle pull left -> smooth reversal right -> fade to 0.
+            let env = sin_f32((t / dur).clamp(0.0, 1.0) * core::f32::consts::PI);
+            let wave = sin_f32((t / dur) * 2.0 * core::f32::consts::PI);
+            let mut f = wave * env * 0.48 * master.max(0.25);
+            if cfg.invert {
+                f = -f;
+            }
+            let mag = force_to_di(f);
+            return FfbOutput {
+                magnitude: mag,
+                centering: f,
+                active: self.test_pulse_remaining_s > 0.0 || mag != 0,
+                ..FfbOutput::default()
+            };
+        }
+
+        // Hard safety gate: never output force when disabled, zero strength, or not actively driving.
+        if !cfg.enabled || master <= 0.001 || !telem.driving {
+            self.reset();
+            return FfbOutput::default();
+        }
+
+        let speed = if telem.speed_ms.is_finite() { telem.speed_ms.max(0.0) } else { 0.0 };
+        let fwd = if telem.fwd_speed_ms.is_finite() { telem.fwd_speed_ms } else { 0.0 };
+        let lat = if telem.lat_speed_ms.is_finite() { telem.lat_speed_ms } else { 0.0 };
+        let vert = if telem.vert_speed_ms.is_finite() { telem.vert_speed_ms } else { 0.0 };
+
+        // Process fresh game-thread telemetry for impact detection & suspension rumble envelope.
+        if telem.seq != self.last_telem_seq {
+            self.last_telem_seq = telem.seq;
+            let dv_f = if telem.dv_fwd.is_finite() { telem.dv_fwd } else { 0.0 };
+            let dv_l = if telem.dv_lat.is_finite() { telem.dv_lat } else { 0.0 };
+            let dv_v = if telem.dv_vert.is_finite() { telem.dv_vert } else { 0.0 };
+
+            let horiz_dv = sqrt_f32(dv_f * dv_f + dv_l * dv_l);
+            let vert_dv = dv_v.abs();
+
+            // Suspension / curb / off-road bump activity (ignoring tiny noise).
+            let bump_energy = ((vert_dv - 0.30).max(0.0) * 0.55 + (vert.abs() - 0.6).max(0.0) * 0.14)
+                .clamp(0.0, 1.0);
+            self.rumble_env = self.rumble_env.max(bump_energy);
+
+            // Real collision / hard landing impact detection.
+            let impact_sev = if horiz_dv > 3.5 {
+                ((horiz_dv - 3.5) / 14.0).clamp(0.0, 1.0)
+            } else if vert_dv > 4.2 {
+                ((vert_dv - 4.2) / 12.0).clamp(0.0, 0.85)
+            } else {
+                0.0
+            };
+            if impact_sev > 0.02 && impact_sev >= self.impact_amp * 0.5 {
+                self.impact_amp = impact_sev;
+                self.impact_elapsed_s = 0.0;
+                if dv_l.abs() > 1.2 {
+                    self.impact_sign = if dv_l >= 0.0 { 1.0 } else { -1.0 };
+                } else {
+                    self.impact_alt = !self.impact_alt;
+                    self.impact_sign = if self.impact_alt { 1.0 } else { -1.0 };
+                }
+            }
+        }
+
+        let center_gain = cfg.centering_pct as f32 / 100.0;
+        let rumble_gain = cfg.rumble_pct as f32 / 100.0;
+        let impact_gain = cfg.impact_pct as f32 / 100.0;
+        let air_scale = if telem.airborne { 0.08 } else { 1.0 };
+        let boat_scale = if telem.is_boat { 0.55 } else { 1.0 };
+
+        // 1. Speed-sensitive Self-Aligning & Centering Torque.
+        //    Pulls opposite `wheel` (`-wheel`) with soft pneumatic-trail saturation.
+        let centering = if speed < 0.6 {
+            0.0
+        } else {
+            let speed_ramp = if fwd >= 0.0 {
+                // Smooth rise up to 14 m/s (~50 km/h), mild highway weight growth up to 1.22x.
+                let base = (fwd / 14.0).clamp(0.0, 1.0);
+                let hi = ((fwd - 14.0).max(0.0) / 36.0).clamp(0.0, 0.22);
+                base + hi
+            } else {
+                // Gentle reverse centering so backing up doesn't snap.
+                ((-fwd) / 10.0).clamp(0.0, 1.0) * 0.35
+            };
+            let trail = soft_sat(wheel * 1.45);
+            -trail * speed_ramp * 0.62 * center_gain * air_scale * boat_scale
+        };
+
+        // 2. Lateral G / Drift Counter-Steer Pull.
+        //    When the car slides laterally (`lat > 0` sliding right), aligning torque pulls the
+        //    front wheels toward the velocity vector (counter-steer into the slide).
+        let counter_steer = if speed > 3.0 && !telem.airborne && !telem.is_boat {
+            let slip = (lat / speed.max(5.0)).clamp(-1.0, 1.0);
+            let spd_w = ((speed - 3.0) / 12.0).clamp(0.0, 1.0);
+            (soft_sat(slip * 1.8) * spd_w * 0.50 * center_gain).clamp(-0.55, 0.55)
+        } else {
+            0.0
+        };
+
+        // 3. Procedural Steering Velocity Damper (prevents DD oscillation, gives light static tire feel).
+        let damp_k = if speed < 0.8 { 0.05 } else { 0.10 + (speed / 30.0).clamp(0.0, 0.08) };
+        let damper = (-self.wheel_vel * damp_k * (0.4 + 0.6 * center_gain)).clamp(-0.25, 0.25);
+
+        // 4. Road Surface / Off-Road / Curb Rumble.
+        self.rumble_env *= exp_neg_f32(dt * 6.5);
+        let rumble = if speed > 1.0 && !telem.airborne && rumble_gain > 0.0 {
+            let freq_hz = if telem.is_boat {
+                6.0 + (speed * 0.25).min(8.0)
+            } else {
+                12.0 + (speed * 0.65).min(24.0)
+            };
+            self.rumble_phase += dt * freq_hz * 2.0 * core::f32::consts::PI;
+            if self.rumble_phase > 628.3185 {
+                self.rumble_phase -= 628.3185;
+            }
+            let wave = sin_f32(self.rumble_phase) * 0.68 + sin_f32(self.rumble_phase * 2.31) * 0.32;
+            let spd_tex = (speed / 25.0).clamp(0.0, 1.0) * 0.045;
+            let bump_tex = self.rumble_env * 0.34;
+            let amp = (spd_tex + bump_tex).min(0.40) * rumble_gain;
+            wave * amp
+        } else {
+            0.0
+        };
+
+        // 5. Collision & Impact Jolt Impulse.
+        let impact = if self.impact_amp > 0.005 && impact_gain > 0.0 {
+            let t = self.impact_elapsed_s;
+            self.impact_elapsed_s += dt;
+            let decay = exp_neg_f32(t * 7.5);
+            if decay < 0.02 {
+                self.impact_amp = 0.0;
+                0.0
+            } else {
+                // 10 Hz damped mechanical wheel kick starting right at peak (`cos(0) = 1.0`).
+                let osc = cos_f32(t * 10.0 * 2.0 * core::f32::consts::PI);
+                (self.impact_sign * self.impact_amp * decay * osc * 0.85 * impact_gain)
+                    .clamp(-0.85, 0.85)
+            }
+        } else {
+            0.0
+        };
+
+        // Smooth base torque gently (keeps DD feel silky) while keeping impacts & rumble crisp.
+        let base = centering + counter_steer + damper;
+        let smooth_alpha = (dt * 35.0).clamp(0.12, 0.75);
+        self.smoothed_force += (base - self.smoothed_force) * smooth_alpha;
+
+        let mut total = (self.smoothed_force + rumble + impact) * master;
+        if !total.is_finite() {
+            total = 0.0;
+        }
+        if cfg.invert {
+            total = -total;
+        }
+        let mag = force_to_di(total);
+
+        FfbOutput {
+            magnitude: mag,
+            centering,
+            counter_steer,
+            damper,
+            rumble,
+            impact,
+            active: true,
+        }
+    }
+}
+
+/// Converts normalized force (`-1.0..=+1.0`) into DirectInput `DICONSTANTFORCE::lMagnitude`
+/// strictly clamped to `[-10_000, +10_000]` (NaN/Inf -> `0`).
+pub fn force_to_di(force: f32) -> i32 {
+    if !force.is_finite() {
+        return 0;
+    }
+    let scaled = (force.clamp(-1.0, 1.0) * DI_FFNOMINALMAX as f32) as i32;
+    scaled.clamp(-DI_FFNOMINALMAX, DI_FFNOMINALMAX)
+}
+
+/// Soft saturation curve `x / sqrt(1 + x^2)` in `(-1, +1)` (no `std` required).
+fn soft_sat(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    x / sqrt_f32(1.0 + x * x)
+}
+
+fn sqrt_f32(x: f32) -> f32 {
+    if !(x > 0.0) {
+        return 0.0;
+    }
+    let mut g = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    for _ in 0..4 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+fn exp_neg_f32(x: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 20.0 {
+        return 0.0;
+    }
+    // Padé / range-reduced `e^-x = (e^(-x/16))^16` for high accuracy across `0..20`.
+    let y = -x / 16.0;
+    let p = 1.0 + y * (1.0 + y * (0.5 + y * (0.166_666_67 + y * 0.041_666_668)));
+    let p2 = p * p;
+    let p4 = p2 * p2;
+    let p8 = p4 * p4;
+    (p8 * p8).clamp(0.0, 1.0)
+}
+
+fn sin_f32(mut x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const PI: f32 = core::f32::consts::PI;
+    const TWO_PI: f32 = 2.0 * PI;
+    let k = (x / TWO_PI) as i32;
+    x -= (k as f32) * TWO_PI;
+    if x > PI {
+        x -= TWO_PI;
+    } else if x < -PI {
+        x += TWO_PI;
+    }
+    // Bhaskara/cubic-quintic approximation accurate to <0.001 across [-pi, pi].
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = if x < 0.0 { -x } else { x };
+    let ax = if ax > PI * 0.5 { PI - ax } else { ax };
+    let x2 = ax * ax;
+    let s = ax * (1.0 - x2 * (0.166_666_67 - x2 * (0.008_333_334 - x2 * 0.000_198_412_7)));
+    sign * s
+}
+
+fn cos_f32(x: f32) -> f32 {
+    sin_f32(x + core::f32::consts::FRAC_PI_2)
+}
+
+// ---------------------------------------------------------------------------
+// Thread-safe bridge between game thread (telemetry/menu) and worker thread (DirectInput8)
+// ---------------------------------------------------------------------------
+
+static TEST_PULSE_REQ: AtomicBool = AtomicBool::new(false);
+static FFB_RESCAN_REQ: AtomicBool = AtomicBool::new(false);
+static LAST_MAG: AtomicI32 = AtomicI32::new(0);
+static LAST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static UPDATE_COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_STATUS_LEN: AtomicU32 = AtomicU32::new(0);
+static LAST_STATUS_LOCK: AtomicBool = AtomicBool::new(false);
+static mut LAST_STATUS_BUF: [u8; 96] = [0u8; 96];
+
+/// Requests a safe 0.9 s FFB test pulse on the background worker thread.
+pub fn request_test_pulse() {
+    TEST_PULSE_REQ.store(true, Release);
+}
+
+/// Requests DirectInput8 FFB device re-enumeration on the background worker thread.
+pub fn request_rescan() {
+    FFB_RESCAN_REQ.store(true, Release);
+}
+
+pub fn take_test_pulse_req() -> bool {
+    TEST_PULSE_REQ.swap(false, AcqRel)
+}
+
+pub fn take_rescan_req() -> bool {
+    FFB_RESCAN_REQ.swap(false, AcqRel)
+}
+
+#[allow(dead_code)]
+pub fn last_magnitude() -> i32 {
+    LAST_MAG.load(Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn last_active() -> bool {
+    LAST_ACTIVE.load(Relaxed)
+}
+
+#[allow(dead_code)]
+pub fn update_count() -> u32 {
+    UPDATE_COUNT.load(Relaxed)
+}
+
+fn set_status_text(s: &str) {
+    for _ in 0..64 {
+        if !LAST_STATUS_LOCK.swap(true, Acquire) {
+            let bytes = s.as_bytes();
+            let n = bytes.len().min(96);
+            unsafe {
+                LAST_STATUS_BUF[..n].copy_from_slice(&bytes[..n]);
+            }
+            LAST_STATUS_LEN.store(n as u32, Release);
+            LAST_STATUS_LOCK.store(false, Release);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+pub fn status_text() -> String {
+    for _ in 0..64 {
+        if !LAST_STATUS_LOCK.swap(true, Acquire) {
+            let n = (LAST_STATUS_LEN.load(Acquire) as usize).min(96);
+            let s = unsafe {
+                core::str::from_utf8(&LAST_STATUS_BUF[..n])
+                    .unwrap_or("Standby")
+                    .into()
+            };
+            LAST_STATUS_LOCK.store(false, Release);
+            return s;
+        }
+        core::hint::spin_loop();
+    }
+    String::from("Standby")
+}
+
+/// Concise status string for the in-game menu & diagnostic log.
+pub fn status_summary() -> String {
+    let base = status_text();
+    let mag = LAST_MAG.load(Relaxed);
+    let pct = (mag as f32 / DI_FFNOMINALMAX as f32 * 100.0) as i32;
+    if base.is_empty() {
+        String::from("Standby")
+    } else if LAST_ACTIVE.load(Relaxed) {
+        format!("{base} ({pct:+}%)")
+    } else {
+        base
+    }
+}
+
+/// Formats a diagnostic line for `Log Full Device & Axis Snapshot`.
+pub fn diagnostic_line(cfg: &Config) -> String {
+    format!(
+        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% rmb={}% imp={}% inv={} mag={} updates={}",
+        status_text(),
+        cfg.ffb_enabled,
+        cfg.ffb_strength_pct,
+        cfg.ffb_centering_pct,
+        cfg.ffb_rumble_pct,
+        cfg.ffb_impact_pct,
+        cfg.ffb_invert,
+        LAST_MAG.load(Relaxed),
+        UPDATE_COUNT.load(Relaxed),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// DirectInput8 FFB Backend (Windows x86_64, zero static imports via PEB/LoadLibraryW)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod dinput {
+    use super::*;
+    use alloc::vec::Vec;
+    use core::ffi::c_void;
+    use core::mem::size_of;
+    use core::ptr;
+    use viper::host::{find_export, find_module, resolve_proc};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // Verified against Windows SDK `dinput.h` / `winapi-0.3.9/src/um/dinput.rs`.
+    const IID_IDIRECTINPUT8W: Guid = Guid {
+        data1: 0xBF79_8031,
+        data2: 0x483A,
+        data3: 0x4DA2,
+        data4: [0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00],
+    };
+    const GUID_CONSTANT_FORCE: Guid = Guid {
+        data1: 0x1354_1C20,
+        data2: 0x8E33,
+        data3: 0x11D0,
+        data4: [0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35],
+    };
+    static GUID_X_AXIS: Guid = Guid {
+        data1: 0xA36D_02E0,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+    static GUID_Y_AXIS: Guid = Guid {
+        data1: 0xA36D_02E1,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+    static GUID_Z_AXIS: Guid = Guid {
+        data1: 0xA36D_02E2,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+    static GUID_RX_AXIS: Guid = Guid {
+        data1: 0xA36D_02F4,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+    static GUID_RY_AXIS: Guid = Guid {
+        data1: 0xA36D_02F5,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+    static GUID_RZ_AXIS: Guid = Guid {
+        data1: 0xA36D_02E3,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+    static GUID_SLIDER: Guid = Guid {
+        data1: 0xA36D_02E4,
+        data2: 0xC9F3,
+        data3: 0x11CF,
+        data4: [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00],
+    };
+
+    const DIRECTINPUT_VERSION: u32 = 0x0800;
+    const DI8DEVCLASS_GAMECTRL: u32 = 4;
+    const DIEDFL_ATTACHEDONLY: u32 = 0x0000_0001;
+    const DIEDFL_FORCEFEEDBACK: u32 = 0x0000_0100;
+    const DIENUM_CONTINUE: i32 = 1;
+
+    const DISCL_EXCLUSIVE: u32 = 0x0000_0001;
+    const DISCL_NONEXCLUSIVE: u32 = 0x0000_0002;
+    const DISCL_FOREGROUND: u32 = 0x0000_0004;
+    const DISCL_BACKGROUND: u32 = 0x0000_0008;
+
+    const DIDF_ABSAXIS: u32 = 0x0000_0001;
+    const DIDFT_AXIS: u32 = 0x0000_0003;
+    const DIDFT_ANYINSTANCE: u32 = 0x00FF_FF00;
+    const DIDFT_FFACTUATOR: u32 = 0x0100_0000;
+    const DIDFT_OPTIONAL: u32 = 0x8000_0000;
+    const DIDOI_FFACTUATOR: u32 = 0x0000_0001;
+
+    const DIPH_DEVICE: u32 = 0;
+    const DIPROP_FFGAIN: *const c_void = 7usize as *const c_void;
+    const DIPROP_AUTOCENTER: *const c_void = 9usize as *const c_void;
+    const DIPROPAUTOCENTER_OFF: u32 = 0;
+
+    const DISFFC_RESET: u32 = 0x0000_0001;
+    const DISFFC_STOPALL: u32 = 0x0000_0002;
+    const DISFFC_SETACTUATORSON: u32 = 0x0000_0010;
+
+    const DIEFF_OBJECTOFFSETS: u32 = 0x0000_0002;
+    const DIEFF_CARTESIAN: u32 = 0x0000_0010;
+    const DIEB_NOTRIGGER: u32 = 0xFFFF_FFFF;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const DIEP_TYPESPECIFICPARAMS: u32 = 0x0000_0100;
+    const DIEP_NORESTART: u32 = 0x4000_0000;
+
+    const DIERR_INPUTLOST: i32 = 0x8007_001Eu32 as i32;
+    const DIERR_NOTACQUIRED: i32 = 0x8007_000Cu32 as i32;
+
+    #[repr(C)]
+    struct DiDeviceInstanceW {
+        dw_size: u32,
+        guid_instance: Guid,
+        guid_product: Guid,
+        dw_dev_type: u32,
+        tsz_instance_name: [u16; 260],
+        tsz_product_name: [u16; 260],
+        guid_ff_driver: Guid,
+        w_usage_page: u16,
+        w_usage: u16,
+    }
+
+    #[repr(C)]
+    struct DiDeviceObjectInstanceW {
+        dw_size: u32,
+        guid_type: Guid,
+        dw_ofs: u32,
+        dw_type: u32,
+        dw_flags: u32,
+        tsz_name: [u16; 260],
+        dw_ff_max_force: u32,
+        dw_ff_force_resolution: u32,
+        w_collection_number: u16,
+        w_designator_index: u16,
+        w_usage_page: u16,
+        w_usage: u16,
+        dw_dimension: u32,
+        w_exponent: u16,
+        w_report_id: u16,
+    }
+
+    #[repr(C)]
+    struct DiObjectDataFormat {
+        pguid: *const Guid,
+        dw_ofs: u32,
+        dw_type: u32,
+        dw_flags: u32,
+    }
+    unsafe impl Sync for DiObjectDataFormat {}
+
+    #[repr(C)]
+    struct DiDataFormat {
+        dw_size: u32,
+        dw_obj_size: u32,
+        dw_flags: u32,
+        dw_data_size: u32,
+        dw_num_objs: u32,
+        rgodf: *const DiObjectDataFormat,
+    }
+    unsafe impl Sync for DiDataFormat {}
+
+    #[repr(C)]
+    struct DiPropHeader {
+        dw_size: u32,
+        dw_header_size: u32,
+        dw_obj: u32,
+        dw_how: u32,
+    }
+
+    #[repr(C)]
+    struct DiPropDword {
+        diph: DiPropHeader,
+        dw_data: u32,
+    }
+
+    #[repr(C)]
+    struct DiConstantForce {
+        l_magnitude: i32,
+    }
+
+    #[repr(C)]
+    struct DiEffect {
+        dw_size: u32,
+        dw_flags: u32,
+        dw_duration: u32,
+        dw_sample_period: u32,
+        dw_gain: u32,
+        dw_trigger_button: u32,
+        dw_trigger_repeat_interval: u32,
+        c_axes: u32,
+        rgdw_axes: *mut u32,
+        rgl_direction: *mut i32,
+        lp_envelope: *mut c_void,
+        cb_type_specific_params: u32,
+        lpv_type_specific_params: *mut c_void,
+        dw_start_delay: u32,
+    }
+
+    const OPT_AXIS: u32 = DIDFT_OPTIONAL | DIDFT_AXIS | DIDFT_ANYINSTANCE;
+
+    // Minimal `DIJOYSTATE`-compatible data format (`dwDataSize = 80`, `DIJOFS_X = 0`) so any
+    // DirectInput8 wheelbase accepts `SetDataFormat` without linking `dinput8.lib`.
+    static JOY_OBJS: [DiObjectDataFormat; 8] = [
+        DiObjectDataFormat { pguid: &GUID_X_AXIS, dw_ofs: 0, dw_type: OPT_AXIS, dw_flags: 0 },
+        DiObjectDataFormat { pguid: &GUID_Y_AXIS, dw_ofs: 4, dw_type: OPT_AXIS, dw_flags: 0 },
+        DiObjectDataFormat { pguid: &GUID_Z_AXIS, dw_ofs: 8, dw_type: OPT_AXIS, dw_flags: 0 },
+        DiObjectDataFormat { pguid: &GUID_RX_AXIS, dw_ofs: 12, dw_type: OPT_AXIS, dw_flags: 0 },
+        DiObjectDataFormat { pguid: &GUID_RY_AXIS, dw_ofs: 16, dw_type: OPT_AXIS, dw_flags: 0 },
+        DiObjectDataFormat { pguid: &GUID_RZ_AXIS, dw_ofs: 20, dw_type: OPT_AXIS, dw_flags: 0 },
+        DiObjectDataFormat { pguid: &GUID_SLIDER, dw_ofs: 24, dw_type: OPT_AXIS, dw_flags: 0 },
+        DiObjectDataFormat { pguid: &GUID_SLIDER, dw_ofs: 28, dw_type: OPT_AXIS, dw_flags: 0 },
+    ];
+
+    static JOY_FORMAT: DiDataFormat = DiDataFormat {
+        dw_size: size_of::<DiDataFormat>() as u32,
+        dw_obj_size: size_of::<DiObjectDataFormat>() as u32,
+        dw_flags: DIDF_ABSAXIS,
+        dw_data_size: 80, // sizeof(DIJOYSTATE)
+        dw_num_objs: JOY_OBJS.len() as u32,
+        rgodf: JOY_OBJS.as_ptr(),
+    };
+
+    type LoadLibraryW = unsafe extern "system" fn(*const u16) -> *const u8;
+    type GetModuleHandleW = unsafe extern "system" fn(*const u16) -> *mut c_void;
+    type GetCurrentProcessId = unsafe extern "system" fn() -> u32;
+    type GetForegroundWindow = unsafe extern "system" fn() -> *mut c_void;
+    type GetDesktopWindow = unsafe extern "system" fn() -> *mut c_void;
+    type GetWindowThreadProcessId = unsafe extern "system" fn(*mut c_void, *mut u32) -> u32;
+    type IsWindowVisible = unsafe extern "system" fn(*mut c_void) -> i32;
+    type EnumWindowsProc = unsafe extern "system" fn(*mut c_void, isize) -> i32;
+    type EnumWindows = unsafe extern "system" fn(EnumWindowsProc, isize) -> i32;
+    type GetTickCount64 = unsafe extern "system" fn() -> u64;
+
+    type DirectInput8CreateFn = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const Guid,
+        *mut *mut c_void,
+        *mut c_void,
+    ) -> i32;
+
+    type EnumDevicesCb = unsafe extern "system" fn(*const DiDeviceInstanceW, *mut c_void) -> i32;
+    type EnumObjectsCb =
+        unsafe extern "system" fn(*const DiDeviceObjectInstanceW, *mut c_void) -> i32;
+
+    // COM vtable helpers (indices verified directly against Microsoft SDK `dinput.h`).
+    unsafe fn vtbl_fn(obj: *mut c_void, index: usize) -> *const c_void {
+        let vtbl = *(obj as *const *const *const c_void);
+        *vtbl.add(index)
+    }
+
+    unsafe fn com_release(obj: *mut c_void) {
+        if !obj.is_null() {
+            let f: unsafe extern "system" fn(*mut c_void) -> u32 =
+                core::mem::transmute(vtbl_fn(obj, 2));
+            f(obj);
+        }
+    }
+
+    unsafe fn di8_create_device(
+        di: *mut c_void,
+        guid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            *mut *mut c_void,
+            *mut c_void,
+        ) -> i32 = core::mem::transmute(vtbl_fn(di, 3));
+        f(di, guid, out, ptr::null_mut())
+    }
+
+    unsafe fn di8_enum_devices(
+        di: *mut c_void,
+        dev_type: u32,
+        cb: EnumDevicesCb,
+        ctx: *mut c_void,
+        flags: u32,
+    ) -> i32 {
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            EnumDevicesCb,
+            *mut c_void,
+            u32,
+        ) -> i32 = core::mem::transmute(vtbl_fn(di, 4));
+        f(di, dev_type, cb, ctx, flags)
+    }
+
+    unsafe fn dev_enum_objects(
+        dev: *mut c_void,
+        cb: EnumObjectsCb,
+        ctx: *mut c_void,
+        flags: u32,
+    ) -> i32 {
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            EnumObjectsCb,
+            *mut c_void,
+            u32,
+        ) -> i32 = core::mem::transmute(vtbl_fn(dev, 4));
+        f(dev, cb, ctx, flags)
+    }
+
+    unsafe fn dev_set_property(
+        dev: *mut c_void,
+        prop: *const c_void,
+        hdr: *const DiPropHeader,
+    ) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void, *const c_void, *const DiPropHeader) -> i32 =
+            core::mem::transmute(vtbl_fn(dev, 6));
+        f(dev, prop, hdr)
+    }
+
+    unsafe fn dev_acquire(dev: *mut c_void) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void) -> i32 =
+            core::mem::transmute(vtbl_fn(dev, 7));
+        f(dev)
+    }
+
+    unsafe fn dev_unacquire(dev: *mut c_void) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void) -> i32 =
+            core::mem::transmute(vtbl_fn(dev, 8));
+        f(dev)
+    }
+
+    unsafe fn dev_set_data_format(dev: *mut c_void, fmt: *const DiDataFormat) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void, *const DiDataFormat) -> i32 =
+            core::mem::transmute(vtbl_fn(dev, 11));
+        f(dev, fmt)
+    }
+
+    unsafe fn dev_set_coop_level(dev: *mut c_void, hwnd: *mut c_void, flags: u32) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32 =
+            core::mem::transmute(vtbl_fn(dev, 13));
+        f(dev, hwnd, flags)
+    }
+
+    unsafe fn dev_create_effect(
+        dev: *mut c_void,
+        guid: *const Guid,
+        eff: *const DiEffect,
+        out: *mut *mut c_void,
+    ) -> i32 {
+        let f: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            *const DiEffect,
+            *mut *mut c_void,
+            *mut c_void,
+        ) -> i32 = core::mem::transmute(vtbl_fn(dev, 18));
+        f(dev, guid, eff, out, ptr::null_mut())
+    }
+
+    unsafe fn dev_send_ff_cmd(dev: *mut c_void, flags: u32) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+            core::mem::transmute(vtbl_fn(dev, 22));
+        f(dev, flags)
+    }
+
+    unsafe fn eff_set_params(eff: *mut c_void, params: *const DiEffect, flags: u32) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void, *const DiEffect, u32) -> i32 =
+            core::mem::transmute(vtbl_fn(eff, 6));
+        f(eff, params, flags)
+    }
+
+    unsafe fn eff_start(eff: *mut c_void, iterations: u32, flags: u32) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32 =
+            core::mem::transmute(vtbl_fn(eff, 7));
+        f(eff, iterations, flags)
+    }
+
+    unsafe fn eff_stop(eff: *mut c_void) -> i32 {
+        let f: unsafe extern "system" fn(*mut c_void) -> i32 =
+            core::mem::transmute(vtbl_fn(eff, 8));
+        f(eff)
+    }
+
+    fn utf16_to_ascii(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let mut s = String::new();
+        for &ch in &buf[..end] {
+            if (0x20..=0x7E).contains(&ch) {
+                s.push(ch as u8 as char);
+            }
+        }
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            String::from("FFB Wheel")
+        } else {
+            String::from(trimmed)
+        }
+    }
+
+    struct EnumCandidate {
+        guid_instance: Guid,
+        vid: u16,
+        pid: u16,
+        name: String,
+    }
+
+    unsafe extern "system" fn enum_devices_cb(
+        inst: *const DiDeviceInstanceW,
+        ctx: *mut c_void,
+    ) -> i32 {
+        if inst.is_null() || ctx.is_null() {
+            return DIENUM_CONTINUE;
+        }
+        let list = &mut *(ctx as *mut Vec<EnumCandidate>);
+        let di = &*inst;
+        let vid = (di.guid_product.data1 & 0xFFFF) as u16;
+        let pid = ((di.guid_product.data1 >> 16) & 0xFFFF) as u16;
+        list.push(EnumCandidate {
+            guid_instance: di.guid_instance,
+            vid,
+            pid,
+            name: utf16_to_ascii(&di.tsz_product_name),
+        });
+        DIENUM_CONTINUE
+    }
+
+    struct AxisSearch {
+        found_any: bool,
+        best_ofs: u32,
+    }
+
+    unsafe extern "system" fn enum_objects_cb(
+        obj: *const DiDeviceObjectInstanceW,
+        ctx: *mut c_void,
+    ) -> i32 {
+        if obj.is_null() || ctx.is_null() {
+            return DIENUM_CONTINUE;
+        }
+        let st = &mut *(ctx as *mut AxisSearch);
+        let o = &*obj;
+        let is_ff = (o.dw_flags & DIDOI_FFACTUATOR) != 0 || (o.dw_type & DIDFT_FFACTUATOR) != 0;
+        if is_ff && (!st.found_any || o.dw_ofs == 0) {
+            st.found_any = true;
+            st.best_ofs = o.dw_ofs;
+        }
+        DIENUM_CONTINUE
+    }
+
+    unsafe fn kernel(name: &str) -> Option<*const c_void> {
+        resolve_proc("kernelbase.dll", name).or_else(|| resolve_proc("kernel32.dll", name))
+    }
+
+    unsafe fn load_dll(name: &str) -> Option<*const u8> {
+        if let Some(m) = find_module(name) {
+            return Some(m);
+        }
+        let load: LoadLibraryW = core::mem::transmute(kernel("LoadLibraryW")?);
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        let m = load(wide.as_ptr());
+        (!m.is_null()).then_some(m)
+    }
+
+    struct FindHwndCtx {
+        pid: u32,
+        is_visible: Option<IsWindowVisible>,
+        get_pid: GetWindowThreadProcessId,
+        found: *mut c_void,
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut FindHwndCtx);
+        let mut wpid = 0u32;
+        (ctx.get_pid)(hwnd, &mut wpid);
+        if wpid == ctx.pid {
+            let vis = ctx.is_visible.map(|f| f(hwnd) != 0).unwrap_or(true);
+            if vis {
+                ctx.found = hwnd;
+                return 0; // stop
+            }
+        }
+        1 // continue
+    }
+
+    unsafe fn find_game_hwnd() -> *mut c_void {
+        let Some(u32_mod) = load_dll("user32.dll") else {
+            return ptr::null_mut();
+        };
+        let pid = kernel("GetCurrentProcessId")
+            .map(|p| {
+                let f: GetCurrentProcessId = core::mem::transmute(p);
+                f()
+            })
+            .unwrap_or(0);
+        let get_pid: Option<GetWindowThreadProcessId> =
+            find_export(u32_mod, "GetWindowThreadProcessId").map(|p| core::mem::transmute(p));
+
+        if let (Some(fg_ptr), Some(gp)) = (find_export(u32_mod, "GetForegroundWindow"), get_pid) {
+            let get_fg: GetForegroundWindow = core::mem::transmute(fg_ptr);
+            let fg = get_fg();
+            if !fg.is_null() {
+                let mut fpid = 0u32;
+                gp(fg, &mut fpid);
+                if fpid == pid {
+                    return fg;
+                }
+            }
+        }
+
+        if let (Some(ew_ptr), Some(gp)) = (find_export(u32_mod, "EnumWindows"), get_pid) {
+            let enum_win: EnumWindows = core::mem::transmute(ew_ptr);
+            let is_vis: Option<IsWindowVisible> =
+                find_export(u32_mod, "IsWindowVisible").map(|p| core::mem::transmute(p));
+            let mut ctx = FindHwndCtx { pid, is_visible: is_vis, get_pid: gp, found: ptr::null_mut() };
+            enum_win(enum_windows_cb, &mut ctx as *mut _ as isize);
+            if !ctx.found.is_null() {
+                return ctx.found;
+            }
+        }
+
+        if let Some(desk_ptr) = find_export(u32_mod, "GetDesktopWindow") {
+            let desk: GetDesktopWindow = core::mem::transmute(desk_ptr);
+            return desk();
+        }
+        ptr::null_mut()
+    }
+
+    pub fn now_ms() -> u64 {
+        unsafe {
+            kernel("GetTickCount64")
+                .map(|p| {
+                    let f: GetTickCount64 = core::mem::transmute(p);
+                    f()
+                })
+                .unwrap_or(0)
+        }
+    }
+
+    pub struct DirectInputFfb {
+        di: *mut c_void,
+        dev: *mut c_void,
+        eff: *mut c_void,
+        axis_ofs: u32,
+        target_vid_pid: Option<(u16, u16)>,
+        effect_running: bool,
+        last_sent_mag: i32,
+        last_send_ms: u64,
+        last_probe_ms: u64,
+        init_logged: bool,
+        name: String,
+    }
+
+    impl DirectInputFfb {
+        pub fn new() -> Self {
+            set_status_text("Standby");
+            Self {
+                di: ptr::null_mut(),
+                dev: ptr::null_mut(),
+                eff: ptr::null_mut(),
+                axis_ofs: 0,
+                target_vid_pid: None,
+                effect_running: false,
+                last_sent_mag: 0,
+                last_send_ms: 0,
+                last_probe_ms: 0,
+                init_logged: false,
+                name: String::new(),
+            }
+        }
+
+        pub fn close(&mut self) {
+            unsafe {
+                if !self.eff.is_null() {
+                    let _ = self.write_constant_force_raw(0);
+                    let _ = eff_stop(self.eff);
+                    com_release(self.eff);
+                    self.eff = ptr::null_mut();
+                }
+                if !self.dev.is_null() {
+                    let _ = dev_send_ff_cmd(self.dev, DISFFC_STOPALL);
+                    let _ = dev_unacquire(self.dev);
+                    com_release(self.dev);
+                    self.dev = ptr::null_mut();
+                }
+                if !self.di.is_null() {
+                    com_release(self.di);
+                    self.di = ptr::null_mut();
+                }
+            }
+            self.effect_running = false;
+            self.last_sent_mag = 0;
+            LAST_MAG.store(0, Relaxed);
+            LAST_ACTIVE.store(false, Relaxed);
+        }
+
+        fn ensure_opened(&mut self, preferred: Option<(u16, u16)>, force_rescan: bool) {
+            if !force_rescan && !self.eff.is_null() && self.target_vid_pid == preferred {
+                return;
+            }
+            let now = now_ms();
+            if !force_rescan
+                && self.eff.is_null()
+                && self.init_logged
+                && now.saturating_sub(self.last_probe_ms) < 3000
+            {
+                return;
+            }
+            self.last_probe_ms = now;
+            self.close();
+            self.target_vid_pid = preferred;
+
+            unsafe {
+                let Some(di_mod) = load_dll("dinput8.dll") else {
+                    set_status_text("dinput8 unavailable");
+                    if !self.init_logged {
+                        self.init_logged = true;
+                        viper::log!("universal-wheel: ffb dinput8.dll not available");
+                    }
+                    return;
+                };
+                let Some(create_ptr) = find_export(di_mod, "DirectInput8Create") else {
+                    set_status_text("dinput8 export missing");
+                    return;
+                };
+                let create_di: DirectInput8CreateFn = core::mem::transmute(create_ptr);
+                let hinst = kernel("GetModuleHandleW")
+                    .map(|p| {
+                        let f: GetModuleHandleW = core::mem::transmute(p);
+                        f(ptr::null())
+                    })
+                    .unwrap_or(ptr::null_mut());
+
+                let mut di: *mut c_void = ptr::null_mut();
+                let hr = create_di(hinst, DIRECTINPUT_VERSION, &IID_IDIRECTINPUT8W, &mut di, ptr::null_mut());
+                if hr < 0 || di.is_null() {
+                    set_status_text("DirectInput8 init failed");
+                    if !self.init_logged {
+                        self.init_logged = true;
+                        viper::log!("universal-wheel: ffb DirectInput8Create failed hr=0x{:08x}", hr as u32);
+                    }
+                    return;
+                }
+                self.di = di;
+
+                let mut cands: Vec<EnumCandidate> = Vec::new();
+                let _ = di8_enum_devices(
+                    di,
+                    DI8DEVCLASS_GAMECTRL,
+                    enum_devices_cb,
+                    &mut cands as *mut _ as *mut c_void,
+                    DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK,
+                );
+                if cands.is_empty() {
+                    set_status_text("No FFB wheel found");
+                    if !self.init_logged || force_rescan {
+                        self.init_logged = true;
+                        viper::log!("universal-wheel: ffb no DirectInput8 force-feedback wheel detected");
+                    }
+                    self.close();
+                    return;
+                }
+
+                // Prefer the device matching the bound steering axis VID/PID; else first FFB wheel.
+                let chosen = preferred
+                    .and_then(|(v, p)| cands.iter().find(|c| c.vid == v && c.pid == p))
+                    .unwrap_or(&cands[0]);
+
+                let mut dev: *mut c_void = ptr::null_mut();
+                let hr = di8_create_device(di, &chosen.guid_instance, &mut dev);
+                if hr < 0 || dev.is_null() {
+                    set_status_text("FFB open failed");
+                    viper::log!(
+                        "universal-wheel: ffb CreateDevice failed for {} ({:04x}:{:04x}) hr=0x{:08x}",
+                        chosen.name,
+                        chosen.vid,
+                        chosen.pid,
+                        hr as u32
+                    );
+                    self.close();
+                    return;
+                }
+                self.dev = dev;
+
+                let hr_fmt = dev_set_data_format(dev, &JOY_FORMAT);
+                if hr_fmt < 0 {
+                    set_status_text("FFB format failed");
+                    viper::log!("universal-wheel: ffb SetDataFormat failed hr=0x{:08x}", hr_fmt as u32);
+                    self.close();
+                    return;
+                }
+
+                let hwnd = find_game_hwnd();
+                let (coop_ok, coop_tag) = if !hwnd.is_null()
+                    && dev_set_coop_level(dev, hwnd, DISCL_EXCLUSIVE | DISCL_BACKGROUND) >= 0
+                {
+                    (true, "Excl/Bg")
+                } else if !hwnd.is_null()
+                    && dev_set_coop_level(dev, hwnd, DISCL_EXCLUSIVE | DISCL_FOREGROUND) >= 0
+                {
+                    (true, "Excl/Fg")
+                } else if dev_set_coop_level(dev, hwnd, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND) >= 0
+                {
+                    (true, "NonExcl")
+                } else {
+                    (false, "Fail")
+                };
+                if !coop_ok {
+                    set_status_text("FFB coop failed");
+                    viper::log!("universal-wheel: ffb SetCooperativeLevel failed (hwnd={:p})", hwnd);
+                    self.close();
+                    return;
+                }
+
+                // Disable driver auto-center spring & set full hardware gain.
+                let ac = DiPropDword {
+                    diph: DiPropHeader {
+                        dw_size: size_of::<DiPropDword>() as u32,
+                        dw_header_size: size_of::<DiPropHeader>() as u32,
+                        dw_obj: 0,
+                        dw_how: DIPH_DEVICE,
+                    },
+                    dw_data: DIPROPAUTOCENTER_OFF,
+                };
+                let _ = dev_set_property(dev, DIPROP_AUTOCENTER, &ac.diph);
+
+                let gn = DiPropDword {
+                    diph: DiPropHeader {
+                        dw_size: size_of::<DiPropDword>() as u32,
+                        dw_header_size: size_of::<DiPropHeader>() as u32,
+                        dw_obj: 0,
+                        dw_how: DIPH_DEVICE,
+                    },
+                    dw_data: DI_FFNOMINALMAX as u32,
+                };
+                let _ = dev_set_property(dev, DIPROP_FFGAIN, &gn.diph);
+
+                // Discover the FFB actuator axis offset (typically `DIJOFS_X = 0`).
+                let mut search = AxisSearch { found_any: false, best_ofs: 0 };
+                let _ = dev_enum_objects(
+                    dev,
+                    enum_objects_cb,
+                    &mut search as *mut _ as *mut c_void,
+                    DIDFT_AXIS,
+                );
+                self.axis_ofs = search.best_ofs;
+
+                let _ = dev_acquire(dev);
+                let _ = dev_send_ff_cmd(dev, DISFFC_RESET);
+                let _ = dev_send_ff_cmd(dev, DISFFC_SETACTUATORSON);
+
+                let mut axis = self.axis_ofs;
+                let mut dir: i32 = 0;
+                let mut cf = DiConstantForce { l_magnitude: 0 };
+                let eff_desc = DiEffect {
+                    dw_size: size_of::<DiEffect>() as u32,
+                    dw_flags: DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS,
+                    dw_duration: INFINITE,
+                    dw_sample_period: 0,
+                    dw_gain: DI_FFNOMINALMAX as u32,
+                    dw_trigger_button: DIEB_NOTRIGGER,
+                    dw_trigger_repeat_interval: 0,
+                    c_axes: 1,
+                    rgdw_axes: &mut axis,
+                    rgl_direction: &mut dir,
+                    lp_envelope: ptr::null_mut(),
+                    cb_type_specific_params: size_of::<DiConstantForce>() as u32,
+                    lpv_type_specific_params: &mut cf as *mut _ as *mut c_void,
+                    dw_start_delay: 0,
+                };
+
+                let mut eff: *mut c_void = ptr::null_mut();
+                let hr_eff = dev_create_effect(dev, &GUID_CONSTANT_FORCE, &eff_desc, &mut eff);
+                if hr_eff < 0 || eff.is_null() {
+                    set_status_text("FFB effect failed");
+                    viper::log!(
+                        "universal-wheel: ffb CreateEffect(ConstantForce) failed for {} (coop={coop_tag}, axis={}) hr=0x{:08x}",
+                        chosen.name,
+                        self.axis_ofs,
+                        hr_eff as u32
+                    );
+                    self.close();
+                    return;
+                }
+
+                self.eff = eff;
+                self.name = chosen.name.clone();
+                self.init_logged = true;
+                let short = if self.name.len() > 22 { &self.name[..22] } else { &self.name };
+                set_status_text(&format!("{short} [{coop_tag}]"));
+                viper::log!(
+                    "universal-wheel: ffb ready on \"{}\" ({:04x}:{:04x}) coop={coop_tag} axis_ofs={} ({} FFB dev(s))",
+                    self.name,
+                    chosen.vid,
+                    chosen.pid,
+                    self.axis_ofs,
+                    cands.len()
+                );
+            }
+        }
+
+        unsafe fn write_constant_force_raw(&self, mag: i32) -> i32 {
+            if self.eff.is_null() {
+                return -1;
+            }
+            let mut axis = self.axis_ofs;
+            let mut dir: i32 = 0;
+            let mut cf = DiConstantForce {
+                l_magnitude: mag.clamp(-DI_FFNOMINALMAX, DI_FFNOMINALMAX),
+            };
+            let eff_desc = DiEffect {
+                dw_size: size_of::<DiEffect>() as u32,
+                dw_flags: DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS,
+                dw_duration: INFINITE,
+                dw_sample_period: 0,
+                dw_gain: DI_FFNOMINALMAX as u32,
+                dw_trigger_button: DIEB_NOTRIGGER,
+                dw_trigger_repeat_interval: 0,
+                c_axes: 1,
+                rgdw_axes: &mut axis,
+                rgl_direction: &mut dir,
+                lp_envelope: ptr::null_mut(),
+                cb_type_specific_params: size_of::<DiConstantForce>() as u32,
+                lpv_type_specific_params: &mut cf as *mut _ as *mut c_void,
+                dw_start_delay: 0,
+            };
+            eff_set_params(self.eff, &eff_desc, DIEP_TYPESPECIFICPARAMS | DIEP_NORESTART)
+        }
+
+        pub fn apply(
+            &mut self,
+            out: &FfbOutput,
+            preferred: Option<DeviceKey>,
+            ffb_enabled: bool,
+            force_rescan: bool,
+        ) {
+            LAST_MAG.store(out.magnitude, Relaxed);
+            LAST_ACTIVE.store(out.active, Relaxed);
+
+            if !ffb_enabled && !out.active {
+                if self.effect_running {
+                    unsafe {
+                        let _ = self.write_constant_force_raw(0);
+                        if !self.eff.is_null() {
+                            let _ = eff_stop(self.eff);
+                        }
+                    }
+                    self.effect_running = false;
+                    self.last_sent_mag = 0;
+                }
+                if force_rescan {
+                    self.close();
+                    set_status_text("FFB Off");
+                }
+                return;
+            }
+
+            let pref = preferred.map(|k| (k.vid, k.pid));
+            self.ensure_opened(pref, force_rescan);
+            if self.eff.is_null() {
+                return;
+            }
+
+            if !out.active {
+                if self.effect_running || self.last_sent_mag != 0 {
+                    unsafe {
+                        let _ = self.write_constant_force_raw(0);
+                        let _ = eff_stop(self.eff);
+                    }
+                    self.effect_running = false;
+                    self.last_sent_mag = 0;
+                }
+                return;
+            }
+
+            let now = now_ms();
+            let delta = (out.magnitude - self.last_sent_mag).abs();
+            // Rate-limit USB FFB updates to ~125 Hz (8 ms) when driving steadily so belt/gear
+            // wheels (Logitech G29/G920, Thrustmaster) never choke, while letting zeroing & big
+            // jolts land immediately.
+            let should_send = !self.effect_running
+                || (out.magnitude == 0 && self.last_sent_mag != 0)
+                || (now.saturating_sub(self.last_send_ms) >= 8 && delta >= 15)
+                || delta >= 400;
+            if !should_send {
+                return;
+            }
+
+            unsafe {
+                let mut hr = self.write_constant_force_raw(out.magnitude);
+                if hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED {
+                    if dev_acquire(self.dev) >= 0 {
+                        let _ = dev_send_ff_cmd(self.dev, DISFFC_SETACTUATORSON);
+                        hr = self.write_constant_force_raw(out.magnitude);
+                        if hr >= 0 {
+                            let _ = eff_start(self.eff, 1, 0);
+                            self.effect_running = true;
+                        }
+                    }
+                } else if hr >= 0 && !self.effect_running {
+                    let hr_start = eff_start(self.eff, 1, 0);
+                    if hr_start == DIERR_INPUTLOST || hr_start == DIERR_NOTACQUIRED {
+                        if dev_acquire(self.dev) >= 0 {
+                            let _ = dev_send_ff_cmd(self.dev, DISFFC_SETACTUATORSON);
+                            if eff_start(self.eff, 1, 0) >= 0 {
+                                self.effect_running = true;
+                            }
+                        }
+                    } else if hr_start >= 0 {
+                        self.effect_running = true;
+                    }
+                }
+                if hr >= 0 {
+                    self.last_sent_mag = out.magnitude;
+                    self.last_send_ms = now;
+                    UPDATE_COUNT.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+mod dinput {
+    use super::*;
+
+    pub fn now_ms() -> u64 {
+        0
+    }
+
+    pub struct DirectInputFfb;
+    impl DirectInputFfb {
+        pub fn new() -> Self {
+            set_status_text("Standby (non-Windows)");
+            Self
+        }
+        pub fn close(&mut self) {
+            LAST_MAG.store(0, Relaxed);
+            LAST_ACTIVE.store(false, Relaxed);
+        }
+        pub fn apply(
+            &mut self,
+            out: &FfbOutput,
+            _preferred: Option<DeviceKey>,
+            _ffb_enabled: bool,
+            _force_rescan: bool,
+        ) {
+            LAST_MAG.store(out.magnitude, Relaxed);
+            LAST_ACTIVE.store(out.active, Relaxed);
+            if out.active {
+                UPDATE_COUNT.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+#[allow(unused_imports)]
+pub use dinput::{now_ms, DirectInputFfb};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_ffb() -> FfbSettings {
+        FfbSettings {
+            enabled: true,
+            strength_pct: 100,
+            centering_pct: 100,
+            rumble_pct: 100,
+            impact_pct: 100,
+            invert: false,
+        }
+    }
+
+    fn road_telem(speed: f32, lat: f32, seq: u32) -> Telemetry {
+        Telemetry {
+            driving: true,
+            is_boat: false,
+            speed_ms: speed,
+            fwd_speed_ms: speed,
+            lat_speed_ms: lat,
+            vert_speed_ms: 0.0,
+            dv_fwd: 0.0,
+            dv_lat: 0.0,
+            dv_vert: 0.0,
+            airborne: false,
+            seq,
+        }
+    }
+
+    #[test]
+    fn zero_force_when_disabled_or_not_driving_or_zero_strength() {
+        let mut eng = FfbEngine::new();
+        let t = road_telem(25.0, 4.0, 1);
+
+        // Disabled -> exact 0 and inactive.
+        let mut cfg = default_ffb();
+        cfg.enabled = false;
+        let out = eng.step(cfg, &t, 0.7, 0.016);
+        assert_eq!(out.magnitude, 0);
+        assert!(!out.active);
+
+        // Zero master strength -> exact 0 and inactive.
+        let mut cfg = default_ffb();
+        cfg.strength_pct = 0;
+        let out = eng.step(cfg, &t, 0.7, 0.016);
+        assert_eq!(out.magnitude, 0);
+        assert!(!out.active);
+
+        // Active while driving -> non-zero, then exiting vehicle zeros immediately.
+        let cfg = default_ffb();
+        let active_out = eng.step(cfg, &t, 0.7, 0.016);
+        assert!(active_out.active);
+        assert_ne!(active_out.magnitude, 0);
+
+        let mut exited = t;
+        exited.driving = false;
+        let stop_out = eng.step(cfg, &exited, 0.7, 0.016);
+        assert_eq!(stop_out.magnitude, 0);
+        assert!(!stop_out.active);
+    }
+
+    #[test]
+    fn speed_sensitive_self_aligning_centering_torque() {
+        let mut eng_slow = FfbEngine::new();
+        let mut eng_fast = FfbEngine::new();
+        let mut cfg = default_ffb();
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+
+        // Turning right (+0.6) while driving straight -> centering pulls left (negative).
+        let mut slow_mag = 0;
+        let mut fast_mag = 0;
+        for i in 1..=20 {
+            slow_mag = eng_slow.step(cfg, &road_telem(3.0, 0.0, i), 0.6, 0.016).magnitude;
+            fast_mag = eng_fast.step(cfg, &road_telem(25.0, 0.0, i), 0.6, 0.016).magnitude;
+        }
+        assert!(slow_mag < 0, "turning right should pull left: {slow_mag}");
+        assert!(fast_mag < slow_mag, "higher speed should build stronger centering: fast={fast_mag}, slow={slow_mag}");
+
+        // Parked (0 m/s) -> no spring fighting the driver.
+        let mut eng_parked = FfbEngine::new();
+        let parked = eng_parked.step(cfg, &road_telem(0.0, 0.0, 1), 0.8, 0.016);
+        assert_eq!(parked.centering, 0.0);
+    }
+
+    #[test]
+    fn drift_counter_steer_pulls_into_slide_and_invert_flips_sign() {
+        let mut eng = FfbEngine::new();
+        let mut cfg = default_ffb();
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+
+        // Wheel centered (0.0), car sliding right (lat = +6 m/s at 18 m/s) -> counter-steer right (+).
+        let mut drift_out = FfbOutput::default();
+        for i in 1..=15 {
+            drift_out = eng.step(cfg, &road_telem(18.0, 6.0, i), 0.0, 0.016);
+        }
+        assert!(drift_out.counter_steer > 0.1, "expected positive counter-steer: {:?}", drift_out);
+        assert!(drift_out.magnitude > 500, "expected positive DI magnitude: {}", drift_out.magnitude);
+
+        // Inverted FFB flips sign cleanly.
+        let mut eng_inv = FfbEngine::new();
+        cfg.invert = true;
+        let mut inv_out = FfbOutput::default();
+        for i in 1..=15 {
+            inv_out = eng_inv.step(cfg, &road_telem(18.0, 6.0, i), 0.0, 0.016);
+        }
+        assert_eq!(inv_out.magnitude, -drift_out.magnitude);
+    }
+
+    #[test]
+    fn collision_jolt_fires_and_decays_and_clamps_safely() {
+        let mut eng = FfbEngine::new();
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+
+        // Baseline cruise -> 0 impact.
+        let steady = eng.step(cfg, &road_telem(20.0, 0.0, 1), 0.0, 0.016);
+        assert_eq!(steady.impact, 0.0);
+
+        // Hard wall hit (dv_fwd = -16 m/s, dv_lat = +5 m/s) -> strong jolt clamped within DI bounds.
+        let mut crash = road_telem(4.0, 0.0, 2);
+        crash.dv_fwd = -16.0;
+        crash.dv_lat = 5.0;
+        let hit = eng.step(cfg, &crash, 0.0, 0.016);
+        assert!(hit.impact.abs() > 0.3, "expected strong collision jolt: {:?}", hit);
+        assert!(hit.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // After ~0.8 s without further hits, jolt decays back to 0.
+        let mut last = hit;
+        for i in 3..=60 {
+            last = eng.step(cfg, &road_telem(4.0, 0.0, i), 0.0, 0.016);
+        }
+        assert!(last.impact.abs() < 0.02, "collision jolt should decay cleanly: {:?}", last);
+    }
+
+    #[test]
+    fn airborne_unloads_steering_and_nan_inputs_clamp_to_zero() {
+        let mut eng = FfbEngine::new();
+        let mut cfg = default_ffb();
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+
+        let mut air = road_telem(30.0, 5.0, 1);
+        air.airborne = true;
+        let air_out = eng.step(cfg, &air, 0.8, 0.016);
+        assert_eq!(air_out.counter_steer, 0.0);
+        assert!(air_out.centering.abs() < 0.1, "airborne steering should be light: {:?}", air_out);
+
+        // Non-finite inputs must never panic or produce out-of-range forces.
+        let nan_telem = Telemetry {
+            driving: true,
+            is_boat: false,
+            speed_ms: f32::NAN,
+            fwd_speed_ms: f32::INFINITY,
+            lat_speed_ms: f32::NEG_INFINITY,
+            vert_speed_ms: f32::NAN,
+            dv_fwd: f32::NAN,
+            dv_lat: f32::NAN,
+            dv_vert: f32::NAN,
+            airborne: false,
+            seq: 2,
+        };
+        let safe = eng.step(cfg, &nan_telem, f32::NAN, f32::NAN);
+        assert!(safe.magnitude.abs() <= DI_FFNOMINALMAX);
+        assert_eq!(force_to_di(f32::NAN), 0);
+        assert_eq!(force_to_di(f32::INFINITY), 0);
+        assert_eq!(force_to_di(5.0), DI_FFNOMINALMAX);
+        assert_eq!(force_to_di(-5.0), -DI_FFNOMINALMAX);
+    }
+
+    #[test]
+    fn test_pulse_runs_while_parked_and_stops_cleanly() {
+        let mut eng = FfbEngine::new();
+        let cfg = default_ffb();
+        let parked = Telemetry::default(); // driving = false
+
+        eng.trigger_test_pulse();
+        let mut saw_pos = false;
+        let mut saw_neg = false;
+        let mut last = FfbOutput::default();
+        for _ in 0..80 {
+            last = eng.step(cfg, &parked, 0.0, 0.016);
+            if last.magnitude > 500 {
+                saw_pos = true;
+            }
+            if last.magnitude < -500 {
+                saw_neg = true;
+            }
+        }
+        assert!(saw_pos && saw_neg, "test pulse should tug both directions cleanly");
+        assert!(!eng.test_pulse_active());
+        assert_eq!(last.magnitude, 0);
+        assert!(!last.active);
+    }
+}

@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "viper-universal-wheel"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "viper",
  "viper-rt",

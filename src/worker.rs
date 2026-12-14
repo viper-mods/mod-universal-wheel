@@ -8,7 +8,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering::*};
 
 use crate::devices::{self, InputDevice};
-use crate::mapping::{self, Config, DrivingOutputs};
+use crate::ffb::{self, DirectInputFfb, FfbEngine, FfbSettings, Telemetry};
+use crate::mapping::{self, AxisRole, Config, DrivingOutputs};
 use crate::{hid, inject, winmm};
 
 const POLL_DRIVING_MS: u32 = 4;
@@ -63,8 +64,27 @@ static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     combined_pedals: false,
     brake_to_reverse: true,
     mt_shift_preset: mapping::ShiftPreset::LbRb,
+    ffb_enabled: true,
+    ffb_strength_pct: 70,
+    ffb_centering_pct: 80,
+    ffb_rumble_pct: 60,
+    ffb_impact_pct: 80,
+    ffb_invert: false,
 });
 static CFG_GEN: AtomicU32 = AtomicU32::new(0);
+static SHARED_TELEM: TryCell<Telemetry> = TryCell::new(Telemetry {
+    driving: false,
+    is_boat: false,
+    speed_ms: 0.0,
+    fwd_speed_ms: 0.0,
+    lat_speed_ms: 0.0,
+    vert_speed_ms: 0.0,
+    dv_fwd: 0.0,
+    dv_lat: 0.0,
+    dv_vert: 0.0,
+    airborne: false,
+    seq: 0,
+});
 static SNAPSHOT: TryCell<Vec<InputDevice>> = TryCell::new(Vec::new());
 static HID_RAW: TryCell<Vec<hid::Device>> = TryCell::new(Vec::new());
 static LAST_OUT: TryCell<DrivingOutputs> = TryCell::new(DrivingOutputs {
@@ -99,6 +119,25 @@ pub fn publish_config(cfg: &Config) {
 pub fn set_driving_state(active: bool, fwd_speed_ms: f32) {
     DRIVING_ACTIVE.store(active, Release);
     FWD_SPEED_BITS.store(fwd_speed_ms.to_bits(), Relaxed);
+    if !active {
+        SHARED_TELEM.with_spin(|t| {
+            t.driving = false;
+            t.speed_ms = 0.0;
+            t.fwd_speed_ms = 0.0;
+            t.lat_speed_ms = 0.0;
+            t.vert_speed_ms = 0.0;
+            t.dv_fwd = 0.0;
+            t.dv_lat = 0.0;
+            t.dv_vert = 0.0;
+            t.airborne = false;
+        });
+    }
+}
+
+pub fn set_telemetry(telem: Telemetry) {
+    DRIVING_ACTIVE.store(telem.driving, Release);
+    FWD_SPEED_BITS.store(telem.fwd_speed_ms.to_bits(), Relaxed);
+    SHARED_TELEM.with_spin(|t| *t = telem);
 }
 
 pub fn request_rescan() {
@@ -138,7 +177,15 @@ static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     combined_pedals: false,
     brake_to_reverse: true,
     mt_shift_preset: mapping::ShiftPreset::LbRb,
+    ffb_enabled: true,
+    ffb_strength_pct: 70,
+    ffb_centering_pct: 80,
+    ffb_rumble_pct: 60,
+    ffb_impact_pct: 80,
+    ffb_invert: false,
 });
+static FALLBACK_FFB_ENG: TryCell<FfbEngine> = TryCell::new(FfbEngine::new());
+static FALLBACK_FFB_DEV: TryCell<Option<DirectInputFfb>> = TryCell::new(None);
 
 pub fn thread_running() -> bool {
     THREAD_STATE.load(Acquire) == 1
@@ -148,7 +195,21 @@ pub fn thread_running() -> bool {
 pub fn poll_fallback() {
     let mut lg = LAST_LOCAL_GEN.load(Acquire);
     FALLBACK_CFG.try_with(|c| {
-        poll_once(c, &mut lg);
+        let out = poll_once(c, &mut lg);
+        FALLBACK_FFB_ENG.try_with(|eng| {
+            if ffb::take_test_pulse_req() {
+                eng.trigger_test_pulse();
+            }
+            let force_rescan = ffb::take_rescan_req();
+            let telem = SHARED_TELEM.try_with(|t| *t).unwrap_or_default();
+            let wheel_pos = out.steer.unwrap_or(0.0);
+            let ffb_out = eng.step(FfbSettings::from_config(c), &telem, wheel_pos, 0.08);
+            let pref = c.axes[AxisRole::Steering as usize].map(|b| b.dev);
+            FALLBACK_FFB_DEV.try_with(|slot| {
+                let dev = slot.get_or_insert_with(DirectInputFfb::new);
+                dev.apply(&ffb_out, pref, c.ffb_enabled, force_rescan);
+            });
+        });
     });
     LAST_LOCAL_GEN.store(lg, Release);
 }
@@ -165,7 +226,7 @@ pub fn set_synthetic_devices(devs: Vec<InputDevice>) {
 }
 
 /// Runs one poll+compute cycle (called from background thread on Windows, or directly in tests).
-pub fn poll_once(local_cfg: &mut Config, last_gen: &mut u32) {
+pub fn poll_once(local_cfg: &mut Config, last_gen: &mut u32) -> DrivingOutputs {
     let g = CFG_GEN.load(Acquire);
     if g != *last_gen {
         if let Some(c) = SHARED_CFG.try_with(|s| s.clone()) {
@@ -177,6 +238,7 @@ pub fn poll_once(local_cfg: &mut Config, last_gen: &mut u32) {
     if RESCAN_REQ.swap(false, AcqRel) {
         let _ = winmm::refresh();
         let n = hid::rescan();
+        ffb::request_rescan();
         viper::log!("universal-wheel: rescanned USB devices ({n} HID interfaces opened)");
     }
 
@@ -209,6 +271,7 @@ pub fn poll_once(local_cfg: &mut Config, last_gen: &mut u32) {
         let spd = f32::from_bits(FWD_SPEED_BITS.load(Relaxed));
         inject::publish(&out, local_cfg.brake_to_reverse, spd, local_cfg.mt_shift_preset);
     }
+    out
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -237,13 +300,37 @@ mod imp {
         let sleep_fn: Option<SleepFn> = kernel("Sleep").map(|p| core::mem::transmute(p));
         let mut local_cfg = Config::default();
         let mut last_gen = u32::MAX;
+        let mut ffb_eng = FfbEngine::new();
+        let mut ffb_dev = DirectInputFfb::new();
+        let mut last_tick_ms = ffb::now_ms();
         while !STOP.load(Acquire) {
-            poll_once(&mut local_cfg, &mut last_gen);
+            let out = poll_once(&mut local_cfg, &mut last_gen);
+            let now = ffb::now_ms();
+            let dt_s = if last_tick_ms != 0 && now > last_tick_ms {
+                ((now - last_tick_ms) as f32 / 1000.0).clamp(0.002, 0.1)
+            } else {
+                POLL_DRIVING_MS as f32 / 1000.0
+            };
+            last_tick_ms = now;
+
+            if ffb::take_test_pulse_req() {
+                ffb_eng.trigger_test_pulse();
+            }
+            let force_rescan = ffb::take_rescan_req();
+            let telem = SHARED_TELEM.try_with(|t| *t).unwrap_or_default();
+            let wheel_pos = out.steer.unwrap_or(0.0);
+            let ffb_out = ffb_eng.step(FfbSettings::from_config(&local_cfg), &telem, wheel_pos, dt_s);
+            let pref_dev = local_cfg.axes[AxisRole::Steering as usize].map(|b| b.dev);
+            ffb_dev.apply(&ffb_out, pref_dev, local_cfg.ffb_enabled, force_rescan);
+
             if let Some(sl) = sleep_fn {
-                let ms = if DRIVING_ACTIVE.load(Relaxed) { POLL_DRIVING_MS } else { POLL_IDLE_MS };
+                let active = DRIVING_ACTIVE.load(Relaxed) || ffb_eng.test_pulse_active();
+                let ms = if active { POLL_DRIVING_MS } else { POLL_IDLE_MS };
                 sl(ms);
             }
         }
+        // Ironclad safety zero & COM release before thread exit.
+        ffb_dev.close();
         0
     }
 
@@ -290,6 +377,11 @@ mod imp {
             }
         }
         THREAD_STATE.store(0, Release);
+        FALLBACK_FFB_DEV.with_spin(|slot| {
+            if let Some(mut dev) = slot.take() {
+                dev.close();
+            }
+        });
         hid::close_all();
     }
 }

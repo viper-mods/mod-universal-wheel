@@ -117,8 +117,8 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.0</span></h1>
-      <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld) &amp; shifter support</div>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.2</span></h1>
+      <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback &amp; shifter support</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
   </div>
@@ -260,6 +260,71 @@
     </div>
   </div>
 
+  <!-- 2b. Universal DirectInput8 Force Feedback (FFB) -->
+  <div class="card" id="secFfb">
+    <div class="card-head" data-toggle="secFfb">
+      <span class="card-title"><span class="chev">&#9662;</span>Force Feedback (DirectInput FFB)</span>
+      <span id="ffbBadge" class="badge live">On</span>
+    </div>
+    <div class="card-body">
+      <div class="row">
+        <div class="row-info">
+          <strong>Enable Force Feedback (FFB)</strong>
+          <span>Universal DirectInput8 constant-force FFB for Moza, Fanatec, Logitech, Thrustmaster, Simagic &amp; any PID wheelbase. Auto-zeros when exiting vehicles or opening menus.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="ffb_enabled" checked /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Overall Strength</strong>
+          <span>Master FFB gain (0%–100%; 70% default is crisp on gear/belt wheels and comfortable on direct-drive bases).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_strength_pct" min="0" max="100" step="5" value="70" />
+          <span class="val-pill" id="val_ffb_strength_pct">70%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Centering / Aligning Torque</strong>
+          <span>Speed-sensitive self-aligning centering feel plus lateral-G / drift counter-steer pull.</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_centering_pct" min="0" max="100" step="5" value="80" />
+          <span class="val-pill" id="val_ffb_centering_pct">80%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Road / Off-Road Rumble</strong>
+          <span>Surface texture, curb vibration, and off-road suspension chatter.</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_rumble_pct" min="0" max="100" step="5" value="60" />
+          <span class="val-pill" id="val_ffb_rumble_pct">60%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Collision Impacts</strong>
+          <span>Sharp transient jolt impulses on crashes, curb hits, and hard landings.</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_impact_pct" min="0" max="100" step="5" value="80" />
+          <span class="val-pill" id="val_ffb_impact_pct">80%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Invert FFB Direction</strong>
+          <span>Flip torque sign if your wheelbase pulls away from center instead of self-centering.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="ffb_invert" /></div>
+      </div>
+      <p class="note">Use <strong>Universal Wheel &rarr; Force Feedback (FFB) &rarr; Test FFB Pulse</strong> in-game to send a safe test tug and inspect live DirectInput8 status.</p>
+    </div>
+  </div>
+
   <!-- 3. Saved Multi-Device Bindings -->
   <div class="card" id="secBindings">
     <div class="card-head" data-toggle="secBindings">
@@ -316,6 +381,12 @@
     combined_pedals: false,
     brake_to_reverse: true,
     mt_shift_preset: 0,
+    ffb_enabled: true,
+    ffb_strength_pct: 70,
+    ffb_centering_pct: 80,
+    ffb_rumble_pct: 60,
+    ffb_impact_pct: 80,
+    ffb_invert: false,
     axis_steer: "",
     axis_throttle: "",
     axis_brake: "",
@@ -428,6 +499,12 @@
     $("clutch_invert").checked = boolVal(m.clutch_invert, DEFAULTS.clutch_invert);
     $("handbrake_deadzone_pct").value = String(numVal(m.handbrake_deadzone_pct, DEFAULTS.handbrake_deadzone_pct));
     $("handbrake_invert").checked = boolVal(m.handbrake_invert, DEFAULTS.handbrake_invert);
+    $("ffb_enabled").checked = boolVal(m.ffb_enabled, DEFAULTS.ffb_enabled);
+    $("ffb_strength_pct").value = String(numVal(m.ffb_strength_pct, DEFAULTS.ffb_strength_pct));
+    $("ffb_centering_pct").value = String(numVal(m.ffb_centering_pct, DEFAULTS.ffb_centering_pct));
+    $("ffb_rumble_pct").value = String(numVal(m.ffb_rumble_pct, DEFAULTS.ffb_rumble_pct));
+    $("ffb_impact_pct").value = String(numVal(m.ffb_impact_pct, DEFAULTS.ffb_impact_pct));
+    $("ffb_invert").checked = boolVal(m.ffb_invert, DEFAULTS.ffb_invert);
     updatePills();
     renderBindings();
   }
@@ -444,6 +521,16 @@
     $("val_brake_deadzone_pct").textContent = $("brake_deadzone_pct").value + "%";
     $("val_clutch_deadzone_pct").textContent = $("clutch_deadzone_pct").value + "%";
     $("val_handbrake_deadzone_pct").textContent = $("handbrake_deadzone_pct").value + "%";
+    const ffbOn = $("ffb_enabled").checked;
+    const fb = $("ffbBadge");
+    if (fb) {
+      fb.textContent = ffbOn ? ($("ffb_strength_pct").value + "%") : "Off";
+      fb.className = ffbOn ? "badge live" : "badge";
+    }
+    $("val_ffb_strength_pct").textContent = $("ffb_strength_pct").value + "%";
+    $("val_ffb_centering_pct").textContent = $("ffb_centering_pct").value + "%";
+    $("val_ffb_rumble_pct").textContent = $("ffb_rumble_pct").value + "%";
+    $("val_ffb_impact_pct").textContent = $("ffb_impact_pct").value + "%";
   }
 
   function collectIntoDoc() {
@@ -465,6 +552,12 @@
     m.clutch_invert = $("clutch_invert").checked;
     m.handbrake_deadzone_pct = Number($("handbrake_deadzone_pct").value);
     m.handbrake_invert = $("handbrake_invert").checked;
+    m.ffb_enabled = $("ffb_enabled").checked;
+    m.ffb_strength_pct = Number($("ffb_strength_pct").value);
+    m.ffb_centering_pct = Number($("ffb_centering_pct").value);
+    m.ffb_rumble_pct = Number($("ffb_rumble_pct").value);
+    m.ffb_impact_pct = Number($("ffb_impact_pct").value);
+    m.ffb_invert = $("ffb_invert").checked;
   }
 
   async function saveNow() {
@@ -497,7 +590,8 @@
     "enabled", "brake_to_reverse", "combined_pedals", "mt_shift_preset",
     "steer_lock_deg", "steer_sens_pct", "steer_deadzone_pct", "steer_linearity_tenths", "steer_invert",
     "throttle_deadzone_pct", "throttle_invert", "brake_deadzone_pct", "brake_invert",
-    "clutch_deadzone_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert"
+    "clutch_deadzone_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert",
+    "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_invert"
   ].forEach((id) => {
     const el = $(id);
     if (!el) return;

@@ -17,19 +17,25 @@ use crate::devices::{self, InputDevice};
 use crate::mapping::{
     AxisRole, ButtonRole, Config, LearnKind, LearnResult, LearnSession, STEER_LOCK_OPTIONS,
 };
-use crate::{hid, save_config, worker};
+use crate::{ffb, hid, save_config, worker};
 
 const PAGE_MAIN: u32 = 1;
 const PAGE_AXES: u32 = 2;
 const PAGE_BUTTONS: u32 = 3;
 const PAGE_TUNING: u32 = 4;
 const PAGE_DEVICES: u32 = 5;
+const PAGE_FFB: u32 = 6;
 
 pub struct WheelState {
     pub cfg: Config,
     pub learn: Option<LearnSession>,
     pub last_refresh_ms: u64,
     pub hooks_note: String,
+    pub prev_veh_addr: usize,
+    pub prev_fwd: f32,
+    pub prev_lat: f32,
+    pub prev_vert: f32,
+    pub telem_seq: u32,
 }
 
 impl WheelState {
@@ -39,6 +45,11 @@ impl WheelState {
             learn: None,
             last_refresh_ms: 0,
             hooks_note: String::from("standby"),
+            prev_veh_addr: 0,
+            prev_fwd: 0.0,
+            prev_lat: 0.0,
+            prev_vert: 0.0,
+            telem_seq: 0,
         }
     }
 }
@@ -75,6 +86,9 @@ impl WheelMenu {
                 .description("Map Shift Up/Down paddles, Handbrake, Horn, Look Behind, Camera & Headlights"),
             Row::submenu("Tuning & Calibration")
                 .description("Steering lock, sensitivity, deadzones, linearity, invert, Brake-to-Rev & MT preset"),
+            Row::submenu("Force Feedback (FFB)")
+                .detail(if st.cfg.ffb_enabled { format!("{}%", st.cfg.ffb_strength_pct) } else { String::from("Off") })
+                .description("DirectInput8 FFB: strength, centering/drift, road rumble, impacts, invert & test pulse"),
             Row::submenu("Detected Devices & Live Axes")
                 .description("Inspect all connected USB wheels/pedals, live values & dump diagnostic log"),
         ]
@@ -180,21 +194,52 @@ impl WheelMenu {
         ]
     }
 
+    fn ffb_rows(cfg: &Config) -> Vec<Row> {
+        vec![
+            Row::toggle("Force Feedback (FFB)", cfg.ffb_enabled)
+                .description("Universal DirectInput8 FFB for Moza, Fanatec, Logitech, Thrustmaster & Simagic"),
+            Row::action("FFB Status")
+                .detail(ffb::status_summary())
+                .description("Live DirectInput8 FFB device status & output torque (Enter: rescan FFB devices)"),
+            Row::action("Overall Strength")
+                .detail(format!("{}%", cfg.ffb_strength_pct))
+                .description("Enter: cycle 0%..100% master FFB gain (70% default; safe on direct-drive bases)"),
+            Row::action("Centering / Aligning")
+                .detail(format!("{}%", cfg.ffb_centering_pct))
+                .description("Enter: cycle 0%..100% speed-sensitive self-aligning torque & drift counter-steer"),
+            Row::action("Road / Off-Road Rumble")
+                .detail(format!("{}%", cfg.ffb_rumble_pct))
+                .description("Enter: cycle 0%..100% road surface texture, curb & off-road suspension vibration"),
+            Row::action("Collision Impacts")
+                .detail(format!("{}%", cfg.ffb_impact_pct))
+                .description("Enter: cycle 0%..100% crash & hard-landing transient steering wheel jolts"),
+            Row::toggle("Invert FFB Direction", cfg.ffb_invert)
+                .description("Flip FFB torque polarity if your wheel pulls away from center instead of centering"),
+            Row::action("Test FFB Pulse")
+                .description("Send a safe 0.9 s left/right test tug to verify your wheelbase responds"),
+        ]
+    }
+
     fn devices_rows(devs: &[InputDevice]) -> Vec<Row> {
         let out = worker::latest_outputs();
         let fmt_opt = |v: Option<f32>| match v {
             Some(x) => format!("{:.0}%", x * 100.0),
             None => String::from("--"),
         };
-        let mut rows = vec![Row::action("Live Driving Out")
-            .detail(format!(
-                "S:{} T:{} B:{} C:{}",
-                fmt_opt(out.steer),
-                fmt_opt(out.throttle),
-                fmt_opt(out.brake),
-                fmt_opt(out.clutch),
-            ))
-            .description("Live normalized Steering (-100..+100%), Throttle, Brake & Clutch outputs")];
+        let mut rows = vec![
+            Row::action("Live Driving Out")
+                .detail(format!(
+                    "S:{} T:{} B:{} C:{}",
+                    fmt_opt(out.steer),
+                    fmt_opt(out.throttle),
+                    fmt_opt(out.brake),
+                    fmt_opt(out.clutch),
+                ))
+                .description("Live normalized Steering (-100..+100%), Throttle, Brake & Clutch outputs"),
+            Row::action("FFB Diagnostics")
+                .detail(ffb::status_summary())
+                .description("Live DirectInput8 Force Feedback wheel status & current torque output"),
+        ];
 
         if devs.is_empty() {
             rows.push(
@@ -248,6 +293,7 @@ impl WheelMenu {
             PAGE_AXES => page.set_rows(Self::axes_rows(&st)),
             PAGE_BUTTONS => page.set_rows(Self::buttons_rows(&st)),
             PAGE_TUNING => page.set_rows(Self::tuning_rows(&st.cfg)),
+            PAGE_FFB => page.set_rows(Self::ffb_rows(&st.cfg)),
             PAGE_DEVICES => page.set_rows(Self::devices_rows(&devs)),
             _ => {}
         }
@@ -343,7 +389,7 @@ impl MenuHandler for WheelMenu {
         };
         if should_refresh {
             let pid = menu.page().map(|p| p.id).unwrap_or(0);
-            if matches!(pid, PAGE_MAIN | PAGE_AXES | PAGE_BUTTONS | PAGE_DEVICES) {
+            if matches!(pid, PAGE_MAIN | PAGE_AXES | PAGE_BUTTONS | PAGE_FFB | PAGE_DEVICES) {
                 self.refresh_current_page(menu);
             }
         }
@@ -371,6 +417,10 @@ impl MenuHandler for WheelMenu {
                     menu.push(Page::new(PAGE_TUNING, "Tuning & Calib", Self::tuning_rows(&st.cfg)));
                 }
                 (PAGE_MAIN, 5) => {
+                    let st = self.state.borrow();
+                    menu.push(Page::new(PAGE_FFB, "Force Feedback", Self::ffb_rows(&st.cfg)));
+                }
+                (PAGE_MAIN, 6) => {
                     let devs = worker::latest_devices();
                     menu.push(Page::new(PAGE_DEVICES, "USB Devices", Self::devices_rows(&devs)));
                 }
@@ -496,6 +546,54 @@ impl MenuHandler for WheelMenu {
                     }
                     self.refresh_current_page(menu);
                 }
+                (PAGE_FFB, r) => {
+                    let mut note: Option<String> = None;
+                    let mut should_save = false;
+                    let cfg_copy = {
+                        let mut st = self.state.borrow_mut();
+                        let step10 = |v: u8| if v >= 100 { 0 } else { (v + 10).min(100) };
+                        match r {
+                            1 => {
+                                ffb::request_rescan();
+                                note = Some(String::from("Rescanning DirectInput8 FFB devices..."));
+                            }
+                            2 => {
+                                st.cfg.ffb_strength_pct = step10(st.cfg.ffb_strength_pct);
+                                should_save = true;
+                            }
+                            3 => {
+                                st.cfg.ffb_centering_pct = step10(st.cfg.ffb_centering_pct);
+                                should_save = true;
+                            }
+                            4 => {
+                                st.cfg.ffb_rumble_pct = step10(st.cfg.ffb_rumble_pct);
+                                should_save = true;
+                            }
+                            5 => {
+                                st.cfg.ffb_impact_pct = step10(st.cfg.ffb_impact_pct);
+                                should_save = true;
+                            }
+                            7 => {
+                                if !st.cfg.ffb_enabled {
+                                    note = Some(String::from("Enable Force Feedback first to run Test FFB Pulse."));
+                                } else {
+                                    ffb::request_test_pulse();
+                                    note = Some(format!("Sending FFB test pulse ({})", ffb::status_text()));
+                                }
+                            }
+                            _ => {}
+                        }
+                        st.cfg.clone()
+                    };
+                    if should_save {
+                        save_config(g, &cfg_copy);
+                        worker::publish_config(&cfg_copy);
+                    }
+                    if let Some(msg) = note {
+                        let _ = g.notify(&msg);
+                    }
+                    self.refresh_current_page(menu);
+                }
                 (PAGE_DEVICES, r) => {
                     let total = menu.page().map(|p| p.rows.len()).unwrap_or(0);
                     if total >= 2 && r == total - 2 {
@@ -506,13 +604,17 @@ impl MenuHandler for WheelMenu {
                         let devs = worker::latest_devices();
                         let hid_raw = worker::latest_hid_raw();
                         let scan = hid::scan();
-                        let cfg_lines = self.state.borrow().cfg.diagnostic_lines();
+                        let (cfg_lines, ffb_line) = {
+                            let st = self.state.borrow();
+                            (st.cfg.diagnostic_lines(), ffb::diagnostic_line(&st.cfg))
+                        };
                         for line in devices::format_diagnostic_snapshot(&devs, &hid_raw, &scan) {
                             viper::log!("{line}");
                         }
                         for line in cfg_lines {
                             viper::log!("{line}");
                         }
+                        viper::log!("{ffb_line}");
                         let _ = g.notify(&format!("Logged {} USB device(s) to viper_universal_wheel.log", devs.len()));
                     }
                 }
@@ -528,6 +630,8 @@ impl MenuHandler for WheelMenu {
                         (PAGE_TUNING, 7) => st.cfg.brake_invert = on,
                         (PAGE_TUNING, 9) => st.cfg.combined_pedals = on,
                         (PAGE_TUNING, 10) => st.cfg.brake_to_reverse = on,
+                        (PAGE_FFB, 0) => st.cfg.ffb_enabled = on,
+                        (PAGE_FFB, 6) => st.cfg.ffb_invert = on,
                         _ => {}
                     }
                     st.cfg.clone()
@@ -548,7 +652,14 @@ mod tests {
 
     #[test]
     fn menu_titles_and_rows_are_ascii_and_fit_cleanly() {
-        let titles = ["Universal Wheel", "Bind Axes", "Bind Buttons", "Tuning & Calib", "USB Devices"];
+        let titles = [
+            "Universal Wheel",
+            "Bind Axes",
+            "Bind Buttons",
+            "Tuning & Calib",
+            "Force Feedback",
+            "USB Devices",
+        ];
         for t in titles {
             assert!(t.is_ascii(), "title must be ASCII: {t}");
             assert!(t.len() <= 24, "title too long for Scaleform box: {t}");
@@ -559,6 +670,7 @@ mod tests {
             WheelMenu::axes_rows(&st),
             WheelMenu::buttons_rows(&st),
             WheelMenu::tuning_rows(&st.cfg),
+            WheelMenu::ffb_rows(&st.cfg),
             WheelMenu::devices_rows(&[]),
         ] {
             assert!(!rows.is_empty());

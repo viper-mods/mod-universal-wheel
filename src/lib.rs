@@ -5,6 +5,7 @@
 extern crate alloc;
 
 mod devices;
+mod ffb;
 mod hid;
 mod inject;
 mod mapping;
@@ -24,7 +25,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.1";
+const MOD_VERSION: &str = "0.1.2";
 const TICK_MS: u64 = 80;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -80,6 +81,12 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "btn_look_behind",
         "btn_camera",
         "btn_headlights",
+        "ffb_enabled",
+        "ffb_strength_pct",
+        "ffb_centering_pct",
+        "ffb_rumble_pct",
+        "ffb_impact_pct",
+        "ffb_invert",
     ];
     let mut out = Vec::new();
     for k in keys {
@@ -115,7 +122,12 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     // Active ONLY when the player is driving (driver seat) a land vehicle or boat (NOT aircraft!).
     let mut active_driving = false;
     let mut fwd_speed = 0.0f32;
+    let mut lat_speed = 0.0f32;
+    let mut vert_speed = 0.0f32;
+    let mut speed_ms = 0.0f32;
     let mut active_vtype = 0u8;
+    let mut active_veh_addr = 0usize;
+    let mut up_z = 1.0f32;
     if let Ok(player) = g.player() {
         if let Ok(Some(veh)) = player.vehicle() {
             let is_driver = veh
@@ -130,8 +142,22 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                 if inject::is_driving_vehicle_type(vtype) {
                     active_driving = true;
                     active_vtype = vtype;
-                    if let (Ok(vel), Ok([_, fwd, _])) = (veh.velocity(), veh.basis()) {
+                    active_veh_addr = addr;
+                    if let (Ok(vel), Ok([right, fwd, up])) = (veh.velocity(), veh.basis()) {
                         fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
+                        lat_speed = vel.x * right.x + vel.y * right.y + vel.z * right.z;
+                        vert_speed = vel.z;
+                        up_z = up.z;
+                        let s2 = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
+                        speed_ms = if s2 > 0.0 {
+                            let mut x = f32::from_bits((s2.to_bits() >> 1) + 0x1fc0_0000);
+                            for _ in 0..4 {
+                                x = 0.5 * (x + s2 / x);
+                            }
+                            x
+                        } else {
+                            0.0
+                        };
                     }
                 }
             }
@@ -141,7 +167,34 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     if active_driving {
         inject::resolve_all_states();
         let (axes_ok, pad_ok) = inject::installed();
-        worker::set_driving_state(true, fwd_speed);
+        let telem = {
+            let mut st = state.borrow_mut();
+            let same_veh = st.prev_veh_addr == active_veh_addr && active_veh_addr != 0;
+            let (dv_fwd, dv_lat, dv_vert) = if same_veh {
+                (fwd_speed - st.prev_fwd, lat_speed - st.prev_lat, vert_speed - st.prev_vert)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            st.prev_veh_addr = active_veh_addr;
+            st.prev_fwd = fwd_speed;
+            st.prev_lat = lat_speed;
+            st.prev_vert = vert_speed;
+            st.telem_seq = st.telem_seq.wrapping_add(1);
+            ffb::Telemetry {
+                driving: true,
+                is_boat: matches!(active_vtype, 2 | 13),
+                speed_ms,
+                fwd_speed_ms: fwd_speed,
+                lat_speed_ms: lat_speed,
+                vert_speed_ms: vert_speed,
+                dv_fwd,
+                dv_lat,
+                dv_vert,
+                airborne: vert_speed.abs() > 3.5 || up_z < 0.35,
+                seq: st.telem_seq,
+            }
+        };
+        worker::set_telemetry(telem);
         inject::set_active(axes_ok, pad_ok);
         if !WAS_DRIVING.swap(true, Ordering::Relaxed) {
             DRIVE_LOG_COUNT.store(0, Ordering::Relaxed);
@@ -173,8 +226,9 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
         }
     } else {
         if WAS_DRIVING.swap(false, Ordering::Relaxed) {
-            viper::log!("universal-wheel: driving inactive (yielding controls)");
+            viper::log!("universal-wheel: driving inactive (yielding controls & zeroing FFB)");
         }
+        state.borrow_mut().prev_veh_addr = 0;
         worker::set_driving_state(false, 0.0);
         inject::set_active(false, false);
     }
@@ -404,12 +458,15 @@ mod test_hook {
             }
         }
         viper::log!(
-            "universal-wheel: test phase={phase} polls={} fwd_spd={fwd_spd:.2} hits(s={hs},t={ht},b={hb},pad={hp}) out=(s={:.2?},t={:.2?},b={:.2?},btns=0x{:x})",
+            "universal-wheel: test phase={phase} polls={} fwd_spd={fwd_spd:.2} hits(s={hs},t={ht},b={hb},pad={hp}) out=(s={:.2?},t={:.2?},b={:.2?},btns=0x{:x}) ffb=(mag={},act={},st=\"{}\")",
             worker::poll_count(),
             out.steer,
             out.throttle,
             out.brake,
-            out.buttons
+            out.buttons,
+            ffb::last_magnitude(),
+            ffb::last_active(),
+            ffb::status_text(),
         );
     }
 }

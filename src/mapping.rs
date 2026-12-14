@@ -271,6 +271,18 @@ pub struct Config {
     pub combined_pedals: bool,
     pub brake_to_reverse: bool,
     pub mt_shift_preset: ShiftPreset,
+    /// v0.1.2: Universal DirectInput8 Force Feedback settings.
+    pub ffb_enabled: bool,
+    /// Overall FFB master gain (`0..=100%`, default `70`).
+    pub ffb_strength_pct: u8,
+    /// Speed-sensitive self-aligning centering & drift counter-steer (`0..=100%`, default `80`).
+    pub ffb_centering_pct: u8,
+    /// Road-surface, curb & off-road suspension rumble (`0..=100%`, default `60`).
+    pub ffb_rumble_pct: u8,
+    /// Collision & hard-landing delta-V impact jolts (`0..=100%`, default `80`).
+    pub ffb_impact_pct: u8,
+    /// Invert FFB torque direction if a wheelbase reverses X-axis force polarity.
+    pub ffb_invert: bool,
 }
 
 impl Default for Config {
@@ -295,6 +307,12 @@ impl Default for Config {
             combined_pedals: false,
             brake_to_reverse: true,
             mt_shift_preset: ShiftPreset::LbRb,
+            ffb_enabled: true,
+            ffb_strength_pct: 70,
+            ffb_centering_pct: 80,
+            ffb_rumble_pct: 60,
+            ffb_impact_pct: 80,
+            ffb_invert: false,
         }
     }
 }
@@ -350,6 +368,12 @@ impl Config {
         kv.push((String::from("wheel.combined"), b(self.combined_pedals)));
         kv.push((String::from("wheel.brake_rev"), b(self.brake_to_reverse)));
         kv.push((String::from("wheel.mt_preset"), format!("{}", self.mt_shift_preset as u8)));
+        kv.push((String::from("wheel.ffb_enabled"), b(self.ffb_enabled)));
+        kv.push((String::from("wheel.ffb_strength"), format!("{}", self.ffb_strength_pct)));
+        kv.push((String::from("wheel.ffb_centering"), format!("{}", self.ffb_centering_pct)));
+        kv.push((String::from("wheel.ffb_rumble"), format!("{}", self.ffb_rumble_pct)));
+        kv.push((String::from("wheel.ffb_impact"), format!("{}", self.ffb_impact_pct)));
+        kv.push((String::from("wheel.ffb_invert"), b(self.ffb_invert)));
         for role in AxisRole::ALL {
             let val = self.axes[role as usize]
                 .as_ref()
@@ -425,6 +449,24 @@ impl Config {
         if let Some(v) = get("wheel.mt_preset").or_else(|| get("mt_shift_preset")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.mt_shift_preset = ShiftPreset::from_u8(v);
         }
+        if let Some(v) = get("wheel.ffb_enabled").or_else(|| get("ffb_enabled")).and_then(parse_bool) {
+            self.ffb_enabled = v;
+        }
+        if let Some(v) = get("wheel.ffb_strength").or_else(|| get("ffb_strength_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.ffb_strength_pct = v.min(100);
+        }
+        if let Some(v) = get("wheel.ffb_centering").or_else(|| get("ffb_centering_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.ffb_centering_pct = v.min(100);
+        }
+        if let Some(v) = get("wheel.ffb_rumble").or_else(|| get("ffb_rumble_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.ffb_rumble_pct = v.min(100);
+        }
+        if let Some(v) = get("wheel.ffb_impact").or_else(|| get("ffb_impact_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
+            self.ffb_impact_pct = v.min(100);
+        }
+        if let Some(v) = get("wheel.ffb_invert").or_else(|| get("ffb_invert")).and_then(parse_bool) {
+            self.ffb_invert = v;
+        }
         for role in AxisRole::ALL {
             let k1 = format!("wheel.axis.{}", role.key());
             let k2 = format!("axis_{}", role.key());
@@ -497,6 +539,15 @@ impl Config {
             self.combined_pedals,
             self.brake_to_reverse,
             self.mt_shift_preset.label(),
+        ));
+        lines.push(format!(
+            "  ffb: enabled={} str={}% ctr={}% rmb={}% imp={}% inv={}",
+            self.ffb_enabled,
+            self.ffb_strength_pct,
+            self.ffb_centering_pct,
+            self.ffb_rumble_pct,
+            self.ffb_impact_pct,
+            self.ffb_invert,
         ));
         for role in AxisRole::ALL {
             if let Some(b) = &self.axes[role as usize] {
@@ -1281,5 +1332,45 @@ mod tests {
         assert!((out_half.throttle.unwrap() - 0.485).abs() < 0.03);
         assert!((out_half.brake.unwrap() - 1.0).abs() < 0.01);
         assert_eq!(ShiftPreset::from_u8(3), ShiftPreset::Off);
+    }
+
+    #[test]
+    fn ffb_config_round_trip_and_clamping() {
+        let mut cfg = Config::default();
+        assert!(cfg.ffb_enabled);
+        assert_eq!(cfg.ffb_strength_pct, 70);
+        assert_eq!(cfg.ffb_centering_pct, 80);
+        assert_eq!(cfg.ffb_rumble_pct, 60);
+        assert_eq!(cfg.ffb_impact_pct, 80);
+        assert!(!cfg.ffb_invert);
+
+        cfg.ffb_enabled = false;
+        cfg.ffb_strength_pct = 55;
+        cfg.ffb_centering_pct = 90;
+        cfg.ffb_rumble_pct = 35;
+        cfg.ffb_impact_pct = 100;
+        cfg.ffb_invert = true;
+
+        let kv = cfg.to_kv();
+        let mut reloaded = Config::default();
+        reloaded.apply_kv(|k| kv.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+        assert_eq!(reloaded, cfg);
+
+        // Launcher TOML keys also apply and clamp cleanly above 100.
+        let toml = [
+            ("ffb_enabled", "true"),
+            ("ffb_strength_pct", "150"),
+            ("ffb_centering_pct", "40"),
+            ("ffb_rumble_pct", "20"),
+            ("ffb_impact_pct", "250"),
+            ("ffb_invert", "false"),
+        ];
+        reloaded.apply_kv(|k| toml.iter().find(|(pk, _)| *pk == k).map(|(_, v)| *v));
+        assert!(reloaded.ffb_enabled);
+        assert_eq!(reloaded.ffb_strength_pct, 100);
+        assert_eq!(reloaded.ffb_centering_pct, 40);
+        assert_eq!(reloaded.ffb_rumble_pct, 20);
+        assert_eq!(reloaded.ffb_impact_pct, 100);
+        assert!(!reloaded.ffb_invert);
     }
 }

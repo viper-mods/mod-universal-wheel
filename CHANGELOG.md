@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.1.2
+
+- **New: Universal DirectInput8 Force Feedback (FFB) for all PID wheelbases:**
+  - Dynamically loads `dinput8.dll` via PEB / `LoadLibraryW` (zero static PE imports), enumerates attached `DIEDFL_FORCEFEEDBACK` devices (preferring the bound Steering wheelbase VID:PID on mixed-brand rigs like Moza + Fanatec), disables driver auto-centering (`DIPROP_AUTOCENTER = OFF`), and drives a continuously updated `GUID_ConstantForce` effect on the device's FFB actuator axis (`DIJOFS_X`) — compatible across Moza, Fanatec, Logitech, Thrustmaster, Simagic, and any DirectInput PID wheelbase.
+  - Real-time GTA VI telemetry physics synthesis:
+    - **Speed-sensitive self-aligning centering torque** with soft pneumatic-trail saturation (light at parking speed, progressive weight with speed, unloads while airborne).
+    - **Lateral-G / drift counter-steer pull** that naturally steers into oversteer slides.
+    - **Procedural steering-velocity damper** to keep direct-drive wheelbases smooth and oscillation-free.
+    - **Road surface, curb & off-road suspension rumble** driven by vehicle speed and vertical suspension activity.
+    - **Collision & hard-landing impact jolts** driven by sudden horizontal/vertical delta-V.
+  - **Safety zeroing**: immediately writes `0` torque and calls `Stop()` whenever exiting a vehicle, opening any mod menu, disabling FFB, or unloading.
+- **New: Force Feedback settings in both the in-game menu & VIper Launcher UI (`viper_universal_wheel.ui.html`):**
+  - Added **Universal Wheel -> Force Feedback (FFB)** submenu and matching Launcher UI card: **FFB Enabled** (default On), **Overall Strength** (0–100%, default 70%), **Centering / Aligning** (0–100%, default 80%), **Road / Off-Road Rumble** (0–100%, default 60%), **Collision Impacts** (0–100%, default 80%), **Invert FFB Direction**, **Test FFB Pulse** (safe 0.9 s left/right test tug right from the menu), and live FFB device status in **Detected Devices & Live Axes** and diagnostic snapshots.
+- Preserves all v0.1.1 Fanatec dual-path pedal injection and MOZA ghost-button filtering unchanged.
+
 ## v0.1.1
 
 - **Dual-Path Analog Pedals (`ActionState_Value` + `CPadDevice` `RT`/`LT`/`LS_X` + `INPUT_FRONTEND_RT`/`LT`):**

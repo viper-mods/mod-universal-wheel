@@ -155,6 +155,26 @@ impl ButtonRole {
         }
     }
 
+    pub fn is_mt_role(self) -> bool {
+        matches!(
+            self,
+            ButtonRole::ShiftUp
+                | ButtonRole::ShiftDown
+                | ButtonRole::GearReverse
+                | ButtonRole::Gear1
+                | ButtonRole::Gear2
+                | ButtonRole::Gear3
+                | ButtonRole::Gear4
+                | ButtonRole::Gear5
+                | ButtonRole::Gear6
+                | ButtonRole::Gear7
+                | ButtonRole::Gear8
+                | ButtonRole::TransMode
+                | ButtonRole::RangeToggle
+                | ButtonRole::SplitterToggle
+        )
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             ButtonRole::ShiftUp => "shift_up",
@@ -242,10 +262,10 @@ impl ShiftPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::LbRb => "Auto (Direct MT)",
-            Self::CircleSquare => "Direct + B/X Fallback",
-            Self::DpadUpDown => "Direct + D-Pad Fallback",
-            Self::Off => "Off (No MT)",
+            Self::LbRb => "LB / RB (Fallback)",
+            Self::CircleSquare => "B / X (Fallback)",
+            Self::DpadUpDown => "D-Pad (Fallback)",
+            Self::Off => "Off",
         }
     }
 }
@@ -365,6 +385,11 @@ pub struct Config {
     pub handbrake_invert: bool,
     pub combined_pedals: bool,
     pub brake_to_reverse: bool,
+    /// v0.1.4: Direct Cross-Mod Bridge to `viper-manual-transmission` v0.4.22+ (default `true`).
+    /// Independent of legacy `mt_shift_preset` so users upgrading from v0.1.1-v0.1.3 with
+    /// `mt_shift_preset = Off` get Direct MT paddles, H-shifter & analog clutch out of the box!
+    pub mt_direct_bridge: bool,
+    /// Legacy `INPUT_FRONTEND_*` fallback preset used ONLY if paired with older MT (< v0.4.22).
     pub mt_shift_preset: ShiftPreset,
     /// v0.1.2: Universal DirectInput8 Force Feedback settings.
     pub ffb_enabled: bool,
@@ -401,6 +426,7 @@ impl Default for Config {
             handbrake_invert: false,
             combined_pedals: false,
             brake_to_reverse: true,
+            mt_direct_bridge: true,
             mt_shift_preset: ShiftPreset::LbRb,
             ffb_enabled: true,
             ffb_strength_pct: 70,
@@ -419,6 +445,14 @@ impl Config {
 
     pub fn has_any_h_shifter_binding(&self) -> bool {
         ButtonRole::SHIFTER.iter().any(|&r| self.buttons[r as usize].is_some())
+    }
+
+    /// Returns `(bound_axes, bound_general_buttons, bound_h_shifter_gears)`.
+    pub fn binding_counts(&self) -> (usize, usize, usize) {
+        let ax = self.axes.iter().filter(|a| a.is_some()).count();
+        let gen = ButtonRole::GENERAL.iter().filter(|&&r| self.buttons[r as usize].is_some()).count();
+        let h = ButtonRole::SHIFTER.iter().filter(|&&r| self.buttons[r as usize].is_some()).count();
+        (ax, gen, h)
     }
 
     pub fn effective_steer_gain(&self) -> f32 {
@@ -466,6 +500,7 @@ impl Config {
         kv.push((String::from("wheel.hb_inv"), b(self.handbrake_invert)));
         kv.push((String::from("wheel.combined"), b(self.combined_pedals)));
         kv.push((String::from("wheel.brake_rev"), b(self.brake_to_reverse)));
+        kv.push((String::from("wheel.mt_direct_bridge"), b(self.mt_direct_bridge)));
         kv.push((String::from("wheel.mt_preset"), format!("{}", self.mt_shift_preset as u8)));
         kv.push((String::from("wheel.ffb_enabled"), b(self.ffb_enabled)));
         kv.push((String::from("wheel.ffb_strength"), format!("{}", self.ffb_strength_pct)));
@@ -492,6 +527,13 @@ impl Config {
 
     /// Loads config from key-value lookup (works for both `store.txt` and `[mod]` TOML overrides).
     pub fn apply_kv<'a>(&mut self, get: impl Fn(&str) -> Option<&'a str>) {
+        self.apply_kv_opts(get, true);
+    }
+
+    /// Loads config from key-value lookup. When `allow_empty_unbind` is `false` (used for Launcher
+    /// TOML overrides), an empty string `""` for `axis_*` / `btn_*` is treated as "not set in UI"
+    /// rather than clearing an existing in-game binding (explicit `"none"` still clears).
+    pub fn apply_kv_opts<'a>(&mut self, get: impl Fn(&str) -> Option<&'a str>, allow_empty_unbind: bool) {
         let parse_bool = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Some(true),
             "false" | "0" | "no" | "off" => Some(false),
@@ -545,6 +587,9 @@ impl Config {
         if let Some(v) = get("wheel.brake_rev").or_else(|| get("brake_to_reverse")).and_then(parse_bool) {
             self.brake_to_reverse = v;
         }
+        if let Some(v) = get("wheel.mt_direct_bridge").or_else(|| get("mt_direct_bridge")).and_then(parse_bool) {
+            self.mt_direct_bridge = v;
+        }
         if let Some(v) = get("wheel.mt_preset").or_else(|| get("mt_shift_preset")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.mt_shift_preset = ShiftPreset::from_u8(v);
         }
@@ -571,10 +616,12 @@ impl Config {
             let k2 = format!("axis_{}", role.key());
             if let Some(raw) = get(&k1).or_else(|| get(&k2)) {
                 let t = raw.trim();
-                if t.is_empty() || t == "none" {
+                if t.eq_ignore_ascii_case("none") || (allow_empty_unbind && t.is_empty()) {
                     self.axes[role as usize] = None;
-                } else if let Some(b) = AxisBind::parse(t) {
-                    self.axes[role as usize] = Some(b);
+                } else if !t.is_empty() {
+                    if let Some(b) = AxisBind::parse(t) {
+                        self.axes[role as usize] = Some(b);
+                    }
                 }
             }
         }
@@ -583,13 +630,96 @@ impl Config {
             let k2 = format!("btn_{}", role.key());
             if let Some(raw) = get(&k1).or_else(|| get(&k2)) {
                 let t = raw.trim();
-                if t.is_empty() || t == "none" {
+                if t.eq_ignore_ascii_case("none") || (allow_empty_unbind && t.is_empty()) {
                     self.buttons[role as usize] = None;
-                } else if let Some(b) = ButtonBind::parse(t) {
-                    self.buttons[role as usize] = Some(b);
+                } else if !t.is_empty() {
+                    if let Some(b) = ButtonBind::parse(t) {
+                        self.buttons[role as usize] = Some(b);
+                    }
                 }
             }
         }
+    }
+
+    /// Bulletproof startup merge of persistent in-game `store.txt` (`wheel.*`) and Launcher UI
+    /// `[mod]` TOML overrides (`mods/viper_universal_wheel.toml`).
+    ///
+    /// - On first launch (no `wheel.*` keys in `store.txt` yet), applies all Launcher TOML values.
+    /// - Once `store.txt` exists, restores **all** in-game axis/button/H-shifter bindings and
+    ///   settings first, and ONLY applies individual Launcher TOML keys whose value actually
+    ///   changed since the last recorded `wheel.toml.<key>` snapshot — and NEVER lets empty `""`
+    ///   TOML placeholders wipe saved in-game bindings!
+    /// - Returns `(merged_config, updated_toml_snapshot_pairs)` to persist back to `store.txt`.
+    pub fn load_merged(
+        store_pairs: &[(String, String)],
+        toml_pairs: &[(String, String)],
+    ) -> (Self, Vec<(String, String)>) {
+        let mut cfg = Self::default();
+        let has_store = store_pairs
+            .iter()
+            .any(|(k, _)| k.starts_with("wheel.") && !k.starts_with("wheel.toml."));
+
+        let mut new_snaps = Vec::new();
+        for (k, v) in toml_pairs {
+            new_snaps.push((format!("wheel.toml.{k}"), v.clone()));
+        }
+
+        if !has_store {
+            cfg.apply_kv_opts(
+                |k| toml_pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()),
+                false,
+            );
+            return (cfg, new_snaps);
+        }
+
+        // 1. Restore saved in-game store (axes, buttons, H-shifter, FFB, tuning, enabled).
+        cfg.apply_kv(|k| store_pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+
+        // 2. Apply ONLY Launcher TOML keys that explicitly changed since the last launch snapshot.
+        let mut changed_toml: Vec<(&str, &str)> = Vec::new();
+        for (k, v) in toml_pairs {
+            let snap_key = format!("wheel.toml.{k}");
+            let prev = store_pairs.iter().find(|(pk, _)| *pk == snap_key).map(|(_, pv)| pv.as_str());
+            match prev {
+                Some(old_v) if old_v != v.as_str() => {
+                    changed_toml.push((k.as_str(), v.as_str()));
+                }
+                None => {
+                    // First upgrade from v0.1.0-v0.1.3 (no snapshot yet): `store.txt` already holds
+                    // the user's latest in-game values. Only adopt a non-empty TOML axis/button
+                    // binding if that slot is currently unbound in `store.txt`, never wipe anything!
+                    if (k.starts_with("axis_") || k.starts_with("btn_")) && !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("none") {
+                        let already_bound = if let Some(ax_k) = k.strip_prefix("axis_") {
+                            AxisRole::ALL
+                                .iter()
+                                .find(|r| r.key() == ax_k)
+                                .map(|&r| cfg.axes[r as usize].is_some())
+                                .unwrap_or(true)
+                        } else if let Some(btn_k) = k.strip_prefix("btn_") {
+                            ButtonRole::ALL
+                                .iter()
+                                .find(|r| r.key() == btn_k)
+                                .map(|&r| cfg.buttons[r as usize].is_some())
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        if !already_bound {
+                            changed_toml.push((k.as_str(), v.as_str()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed_toml.is_empty() {
+            cfg.apply_kv_opts(
+                |k| changed_toml.iter().find(|(pk, _)| *pk == k).map(|(_, v)| *v),
+                false,
+            );
+        }
+
+        (cfg, new_snaps)
     }
 
     /// Re-samples the current raw value of every bound axis as its neutral resting center/floor,
@@ -623,20 +753,23 @@ impl Config {
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(format!(
-            "  cfg: enabled={} lock={}deg sens={}% dz(s={},t={},b={}) lin={}.{} inv(s={},t={},b={}) combined={} brake_rev={} mt={}",
+            "  cfg: enabled={} lock={}deg sens={}% dz(s={},t={},b={},c={}) lin={}.{} inv(s={},t={},b={},c={}) combined={} brake_rev={} mt_bridge={} mt_fallback={}",
             self.enabled,
             self.steer_lock_deg,
             self.steer_sens_pct,
             self.steer_deadzone_pct,
             self.throttle_deadzone_pct,
             self.brake_deadzone_pct,
+            self.clutch_deadzone_pct,
             self.steer_linearity_tenths / 10,
             self.steer_linearity_tenths % 10,
             self.steer_invert,
             self.throttle_invert,
             self.brake_invert,
+            self.clutch_invert,
             self.combined_pedals,
             self.brake_to_reverse,
+            self.mt_direct_bridge,
             self.mt_shift_preset.label(),
         ));
         lines.push(format!(
@@ -1534,5 +1667,81 @@ mod tests {
             learn.step(&dev_with(alloc::vec![12]), 1150),
             LearnResult::BoundButton(ButtonRole::Gear1, ButtonBind { dev: shifter, button: 12 })
         );
+    }
+
+    #[test]
+    fn load_merged_preserves_in_game_bindings_against_empty_launcher_toml_and_applies_changed_sliders() {
+        // Reproduce HUC Tonton's exact bug: user bound MOZA R9 + Fanatec pedals + H-shifter in-game
+        // (`store.txt`) while `mods/viper_universal_wheel.toml` (from Launcher UI) had `enabled=false`,
+        // `mt_shift_preset=3` (Off), and empty `axis_*=""` / `btn_*=""` placeholders!
+        let moza = DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 };
+        let fanatec = DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 };
+        let mut saved = Config::default();
+        saved.enabled = true;
+        saved.steer_lock_deg = 900;
+        saved.steer_sens_pct = 90;
+        saved.mt_shift_preset = ShiftPreset::Off; // Legacy Off from v0.1.1-v0.1.3
+        saved.axes[AxisRole::Steering as usize] = Some(AxisBind {
+            dev: moza, page: 0x01, usage: 0x30, rest: 32736, cal_min: 0, cal_max: 65535, auto_invert: false,
+        });
+        saved.axes[AxisRole::Clutch as usize] = Some(AxisBind {
+            dev: fanatec, page: 0x01, usage: 0x32, rest: 0, cal_min: 0, cal_max: 4095, auto_invert: false,
+        });
+        saved.buttons[ButtonRole::ShiftUp as usize] = Some(ButtonBind { dev: moza, button: 14 });
+        saved.buttons[ButtonRole::ShiftDown as usize] = Some(ButtonBind { dev: moza, button: 13 });
+        saved.buttons[ButtonRole::GearReverse as usize] = Some(ButtonBind { dev: moza, button: 113 });
+        saved.buttons[ButtonRole::Gear1 as usize] = Some(ButtonBind { dev: moza, button: 114 });
+        saved.buttons[ButtonRole::Gear6 as usize] = Some(ButtonBind { dev: moza, button: 119 });
+
+        let mut store_pairs = saved.to_kv();
+        // Simulate upgrading from v0.1.3 where `wheel.mt_direct_bridge` wasn't saved yet.
+        store_pairs.retain(|(k, _)| k != "wheel.mt_direct_bridge");
+
+        let launcher_toml: Vec<(String, String)> = [
+            ("enabled", "false"),
+            ("steer_lock_deg", "900"),
+            ("ffb_strength_pct", "100"),
+            ("mt_shift_preset", "3"),
+            ("axis_steer", ""),
+            ("axis_clutch", ""),
+            ("btn_shift_up", ""),
+            ("btn_shift_down", ""),
+            ("btn_gear_r", ""),
+            ("btn_gear_1", ""),
+            ("btn_gear_6", ""),
+        ]
+        .iter()
+        .map(|(k, v)| (String::from(*k), String::from(*v)))
+        .collect();
+
+        // 1st boot on v0.1.4: ALL in-game bindings & enabled=true MUST survive, AND mt_direct_bridge=true!
+        let (cfg1, snaps1) = Config::load_merged(&store_pairs, &launcher_toml);
+        assert!(cfg1.enabled, "stale enabled=false in Launcher TOML must never disable wheel");
+        assert!(cfg1.mt_direct_bridge, "Direct MT Bridge must default true even when legacy preset is Off");
+        assert_eq!(cfg1.axes[AxisRole::Steering as usize], saved.axes[AxisRole::Steering as usize]);
+        assert_eq!(cfg1.axes[AxisRole::Clutch as usize], saved.axes[AxisRole::Clutch as usize]);
+        assert_eq!(cfg1.buttons[ButtonRole::ShiftUp as usize], Some(ButtonBind { dev: moza, button: 14 }));
+        assert_eq!(cfg1.buttons[ButtonRole::GearReverse as usize], Some(ButtonBind { dev: moza, button: 113 }));
+        assert_eq!(cfg1.buttons[ButtonRole::Gear1 as usize], Some(ButtonBind { dev: moza, button: 114 }));
+        assert_eq!(cfg1.buttons[ButtonRole::Gear6 as usize], Some(ButtonBind { dev: moza, button: 119 }));
+
+        // Persist updated store + snapshots, then edit ONLY `steer_lock_deg` in Launcher UI (900 -> 540).
+        let mut store2 = cfg1.to_kv();
+        store2.extend(snaps1);
+        let mut launcher_toml2 = launcher_toml.clone();
+        launcher_toml2.iter_mut().find(|(k, _)| k == "steer_lock_deg").unwrap().1 = String::from("540");
+
+        let (cfg2, _snaps2) = Config::load_merged(&store2, &launcher_toml2);
+        assert_eq!(cfg2.steer_lock_deg, 540, "changed Launcher UI slider must apply cleanly");
+        assert!(cfg2.enabled, "unchanged enabled=false in Launcher TOML must still not override store.txt");
+        assert_eq!(cfg2.buttons[ButtonRole::Gear1 as usize], Some(ButtonBind { dev: moza, button: 114 }));
+        assert_eq!(cfg2.buttons[ButtonRole::ShiftUp as usize], Some(ButtonBind { dev: moza, button: 14 }));
+
+        // Explicit `"none"` (user clicked Clear in Launcher UI) MUST unbind that specific button.
+        let mut launcher_toml3 = launcher_toml2.clone();
+        launcher_toml3.iter_mut().find(|(k, _)| k == "btn_gear_6").unwrap().1 = String::from("none");
+        let (cfg3, _) = Config::load_merged(&store2, &launcher_toml3);
+        assert_eq!(cfg3.buttons[ButtonRole::Gear6 as usize], None);
+        assert_eq!(cfg3.buttons[ButtonRole::Gear1 as usize], Some(ButtonBind { dev: moza, button: 114 }));
     }
 }

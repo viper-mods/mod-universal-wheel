@@ -117,7 +117,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.3</span></h1>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.4</span></h1>
       <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
@@ -153,15 +153,22 @@
       </div>
       <div class="row">
         <div class="row-info">
-          <strong>Manual Transmission Bridge Mode</strong>
-          <span>Direct Bridge connects straight to Manual Transmission v0.4.22+ for paddles, H-pattern shifter (R/N/1-8) &amp; analog clutch — works even with MT Controller Preset Off and never double-shifts.</span>
+          <strong>Direct Manual Transmission Bridge (Recommended)</strong>
+          <span>Sends wheel paddles, H-pattern shifter (R/N/1-8), analog clutch &amp; mode/range/splitter directly to Manual Transmission v0.4.22+ with zero double-shifting — even when MT Controller Preset is Off.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="mt_direct_bridge" checked /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Legacy MT Fallback Preset (Older MT &lt; v0.4.22 Only)</strong>
+          <span>Ignored automatically while Direct MT Bridge is connected. Only used if paired with an older Manual Transmission version without direct bus exports.</span>
         </div>
         <div class="ctrl">
           <select id="mt_shift_preset">
-            <option value="0">Auto — Direct MT Bridge (Recommended)</option>
-            <option value="1">Direct MT + B/X Legacy Fallback</option>
-            <option value="2">Direct MT + D-Pad Legacy Fallback</option>
-            <option value="3">Off (No Manual Transmission)</option>
+            <option value="0">LB / RB (Fallback)</option>
+            <option value="1">B / X (Fallback)</option>
+            <option value="2">D-Pad Up / Down (Fallback)</option>
+            <option value="3">Off</option>
           </select>
         </div>
       </div>
@@ -333,7 +340,7 @@
     </div>
     <div class="card-body">
       <p class="note" style="margin-bottom:8px;">
-        Use the in-game <strong>Universal Wheel</strong> menu (<strong>Bind Axes</strong>, <strong>Bind Buttons</strong> &amp; <strong>H-Pattern Shifter</strong>) for 1-click Move-to-Bind / Press-to-Bind with full 16-bit HID auto-calibration &amp; Fanatec auto-invert. Saved bindings appear here and can be cleared individually.
+        In-game bindings from <strong>Bind Axes</strong>, <strong>Bind Buttons</strong> &amp; <strong>H-Pattern Shifter</strong> auto-save permanently to <code>mods/viper-universal-wheel/store.txt</code> and are never overwritten when you edit sliders here. Only explicit TOML overrides appear below.
       </p>
       <div id="bindList"></div>
     </div>
@@ -380,6 +387,7 @@
     handbrake_invert: false,
     combined_pedals: false,
     brake_to_reverse: true,
+    mt_direct_bridge: true,
     mt_shift_preset: 0,
     ffb_enabled: true,
     ffb_strength_pct: 70,
@@ -497,7 +505,7 @@
     box.querySelectorAll("button[data-clear]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const k = btn.getAttribute("data-clear");
-        parsedDoc.mod[k] = "";
+        parsedDoc.mod[k] = "none";
         renderBindings();
         scheduleSave();
       });
@@ -509,6 +517,7 @@
     $("enabled").checked = boolVal(m.enabled, DEFAULTS.enabled);
     $("brake_to_reverse").checked = boolVal(m.brake_to_reverse, DEFAULTS.brake_to_reverse);
     $("combined_pedals").checked = boolVal(m.combined_pedals, DEFAULTS.combined_pedals);
+    $("mt_direct_bridge").checked = boolVal(m.mt_direct_bridge, DEFAULTS.mt_direct_bridge);
     $("mt_shift_preset").value = String(numVal(m.mt_shift_preset, DEFAULTS.mt_shift_preset));
     $("steer_lock_deg").value = String(numVal(m.steer_lock_deg, DEFAULTS.steer_lock_deg));
     $("steer_sens_pct").value = String(numVal(m.steer_sens_pct, DEFAULTS.steer_sens_pct));
@@ -562,6 +571,7 @@
     m.enabled = $("enabled").checked;
     m.brake_to_reverse = $("brake_to_reverse").checked;
     m.combined_pedals = $("combined_pedals").checked;
+    m.mt_direct_bridge = $("mt_direct_bridge").checked;
     m.mt_shift_preset = Number($("mt_shift_preset").value);
     m.steer_lock_deg = Number($("steer_lock_deg").value);
     m.steer_sens_pct = Number($("steer_sens_pct").value);
@@ -582,6 +592,13 @@
     m.ffb_rumble_pct = Number($("ffb_rumble_pct").value);
     m.ffb_impact_pct = Number($("ffb_impact_pct").value);
     m.ffb_invert = $("ffb_invert").checked;
+    // Never write empty placeholder strings for unset axis/button bindings into TOML
+    // so editing Launcher tuning sliders never shadows in-game `store.txt` bindings.
+    BIND_ROWS.forEach((r) => {
+      if (m[r.key] === "" || m[r.key] === undefined || m[r.key] === null) {
+        delete m[r.key];
+      }
+    });
   }
 
   async function saveNow() {
@@ -611,7 +628,7 @@
   }
 
   [
-    "enabled", "brake_to_reverse", "combined_pedals", "mt_shift_preset",
+    "enabled", "brake_to_reverse", "combined_pedals", "mt_direct_bridge", "mt_shift_preset",
     "steer_lock_deg", "steer_sens_pct", "steer_deadzone_pct", "steer_linearity_tenths", "steer_invert",
     "throttle_deadzone_pct", "throttle_invert", "brake_deadzone_pct", "brake_invert",
     "clutch_deadzone_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert",

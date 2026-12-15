@@ -117,8 +117,8 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.2</span></h1>
-      <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback &amp; shifter support</div>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.3</span></h1>
+      <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
   </div>
@@ -153,14 +153,14 @@
       </div>
       <div class="row">
         <div class="row-info">
-          <strong>Manual Transmission Paddle Preset</strong>
-          <span>Match your Manual Transmission controller shift preset so wheel paddles shift gears seamlessly.</span>
+          <strong>Manual Transmission Bridge Mode</strong>
+          <span>Direct Bridge connects straight to Manual Transmission v0.4.22+ for paddles, H-pattern shifter (R/N/1-8) &amp; analog clutch — works even with MT Controller Preset Off and never double-shifts.</span>
         </div>
         <div class="ctrl">
           <select id="mt_shift_preset">
-            <option value="0">LB / RB (Default)</option>
-            <option value="1">B / X (Circle / Square)</option>
-            <option value="2">D-Pad Up / Down</option>
+            <option value="0">Auto — Direct MT Bridge (Recommended)</option>
+            <option value="1">Direct MT + B/X Legacy Fallback</option>
+            <option value="2">Direct MT + D-Pad Legacy Fallback</option>
             <option value="3">Off (No Manual Transmission)</option>
           </select>
         </div>
@@ -242,7 +242,7 @@
         </div>
       </div>
       <div class="row">
-        <div class="row-info"><strong>Clutch Deadzone &amp; Invert</strong><span>Optional clutch pedal for Manual Transmission (`L3` Clutch preset).</span></div>
+        <div class="row-info"><strong>Clutch Deadzone &amp; Invert</strong><span>Analog clutch pedal for Manual Transmission (progressive bite point, stall relief &amp; free-revving via Direct MT Bridge).</span></div>
         <div class="ctrl">
           <input type="range" id="clutch_deadzone_pct" min="0" max="20" step="1" value="5" />
           <span class="val-pill" id="val_clutch_deadzone_pct">5%</span>
@@ -333,7 +333,7 @@
     </div>
     <div class="card-body">
       <p class="note" style="margin-bottom:8px;">
-        Use the in-game <strong>Universal Wheel</strong> menu (<strong>Bind Axes</strong> / <strong>Bind Buttons</strong>) for 1-click Move-to-Bind with full 16-bit HID auto-calibration &amp; Fanatec auto-invert. Saved bindings appear here and can be cleared individually.
+        Use the in-game <strong>Universal Wheel</strong> menu (<strong>Bind Axes</strong>, <strong>Bind Buttons</strong> &amp; <strong>H-Pattern Shifter</strong>) for 1-click Move-to-Bind / Press-to-Bind with full 16-bit HID auto-calibration &amp; Fanatec auto-invert. Saved bindings appear here and can be cleared individually.
       </p>
       <div id="bindList"></div>
     </div>
@@ -398,14 +398,26 @@
     btn_horn: "",
     btn_look_behind: "",
     btn_camera: "",
-    btn_headlights: ""
+    btn_headlights: "",
+    btn_gear_r: "",
+    btn_gear_1: "",
+    btn_gear_2: "",
+    btn_gear_3: "",
+    btn_gear_4: "",
+    btn_gear_5: "",
+    btn_gear_6: "",
+    btn_gear_7: "",
+    btn_gear_8: "",
+    btn_trans_mode: "",
+    btn_range_toggle: "",
+    btn_splitter_toggle: ""
   };
 
   const BIND_ROWS = [
     { key: "axis_steer", label: "Steering Axis" },
     { key: "axis_throttle", label: "Throttle Pedal" },
     { key: "axis_brake", label: "Brake Pedal" },
-    { key: "axis_clutch", label: "Clutch Pedal" },
+    { key: "axis_clutch", label: "Clutch Pedal (Analog MT)" },
     { key: "axis_handbrake", label: "Handbrake Axis" },
     { key: "btn_shift_up", label: "Shift Up (Paddle +)" },
     { key: "btn_shift_down", label: "Shift Down (Paddle -)" },
@@ -413,7 +425,19 @@
     { key: "btn_horn", label: "Horn Button" },
     { key: "btn_look_behind", label: "Look Behind Button" },
     { key: "btn_camera", label: "Camera Switch Button" },
-    { key: "btn_headlights", label: "Headlights Button" }
+    { key: "btn_headlights", label: "Headlights Button" },
+    { key: "btn_trans_mode", label: "MT Auto / Manual Mode" },
+    { key: "btn_range_toggle", label: "MT Range Box (Hi/Lo)" },
+    { key: "btn_splitter_toggle", label: "MT Splitter (Hi/Lo)" },
+    { key: "btn_gear_r", label: "H-Shifter: Reverse (R)" },
+    { key: "btn_gear_1", label: "H-Shifter: 1st Gear" },
+    { key: "btn_gear_2", label: "H-Shifter: 2nd Gear" },
+    { key: "btn_gear_3", label: "H-Shifter: 3rd Gear" },
+    { key: "btn_gear_4", label: "H-Shifter: 4th Gear" },
+    { key: "btn_gear_5", label: "H-Shifter: 5th Gear" },
+    { key: "btn_gear_6", label: "H-Shifter: 6th Gear" },
+    { key: "btn_gear_7", label: "H-Shifter: 7th Gear" },
+    { key: "btn_gear_8", label: "H-Shifter: 8th Gear" }
   ];
 
   let parsedDoc = { keys: {}, mod: Object.assign({}, DEFAULTS) };

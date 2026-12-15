@@ -9,8 +9,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering:
 
 use crate::devices::{self, InputDevice};
 use crate::ffb::{self, DirectInputFfb, FfbEngine, FfbSettings, Telemetry};
-use crate::mapping::{self, AxisRole, Config, DrivingOutputs};
-use crate::{hid, inject, winmm};
+use crate::mapping::{self, AxisRole, ButtonRole, Config, DrivingOutputs};
+use crate::{hid, inject, mt_bridge, winmm};
 
 const POLL_DRIVING_MS: u32 = 4;
 const POLL_IDLE_MS: u32 = 16;
@@ -47,7 +47,7 @@ impl<T> TryCell<T> {
 static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     enabled: false,
     axes: [None; 5],
-    buttons: [None; 7],
+    buttons: [None; ButtonRole::COUNT],
     steer_lock_deg: 360,
     steer_sens_pct: 100,
     steer_deadzone_pct: 2,
@@ -105,6 +105,8 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD_STATE: AtomicU8 = AtomicU8::new(0);
 static THREAD_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static POLL_COUNT: AtomicU32 = AtomicU32::new(0);
+static PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static PENDING_BTN_EDGES: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(feature = "test-hook")]
 static SYNTH_DEVS: TryCell<Vec<InputDevice>> = TryCell::new(Vec::new());
@@ -156,11 +158,20 @@ pub fn latest_outputs() -> DrivingOutputs {
     LAST_OUT.with_spin(|v| *v).unwrap_or_default()
 }
 
+/// Drains rising edges of all bound USB buttons captured at the 250 Hz USB reader rate.
+pub fn take_button_edges() -> u32 {
+    PENDING_BTN_EDGES.swap(0, AcqRel)
+}
+
+pub fn clear_button_edges() {
+    PENDING_BTN_EDGES.store(0, Release);
+}
+
 static LAST_LOCAL_GEN: AtomicU32 = AtomicU32::new(u32::MAX);
 static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     enabled: false,
     axes: [None; 5],
-    buttons: [None; 7],
+    buttons: [None; ButtonRole::COUNT],
     steer_lock_deg: 360,
     steer_sens_pct: 100,
     steer_deadzone_pct: 2,
@@ -268,8 +279,23 @@ pub fn poll_once(local_cfg: &mut Config, last_gen: &mut u32) -> DrivingOutputs {
     POLL_COUNT.fetch_add(1, Relaxed);
 
     if local_cfg.enabled && local_cfg.has_any_binding() && DRIVING_ACTIVE.load(Acquire) {
+        let prev = PREV_BUTTONS.swap(out.buttons, AcqRel);
+        let rising = out.buttons & !prev;
+        if rising != 0 {
+            PENDING_BTN_EDGES.fetch_or(rising, AcqRel);
+        }
         let spd = f32::from_bits(FWD_SPEED_BITS.load(Relaxed));
-        inject::publish(&out, local_cfg.brake_to_reverse, spd, local_cfg.mt_shift_preset);
+        inject::publish(
+            &out,
+            local_cfg.brake_to_reverse,
+            spd,
+            local_cfg.mt_shift_preset,
+            mt_bridge::is_live(),
+            mt_bridge::is_mt_enabled(),
+        );
+    } else {
+        PREV_BUTTONS.store(out.buttons, Release);
+        PENDING_BTN_EDGES.store(0, Release);
     }
     out
 }

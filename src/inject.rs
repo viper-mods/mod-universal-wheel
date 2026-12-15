@@ -152,11 +152,18 @@ pub struct InjectionPlan {
 
 /// Pure function mapping computed wheel/pedal outputs into action slot values, `CPadDevice` analog
 /// triggers/stick, and non-conflicting digital pad bits.
+///
+/// When `mt_direct_bridge` is `true` (`viper-manual-transmission` v0.4.22+ connected via
+/// `g.call_export`), all legacy `INPUT_FRONTEND_*` shift/clutch slots (`13..=19`) are suppressed
+/// automatically so wheel paddles & clutch NEVER double-shift — even if the user also keeps a
+/// controller preset active in Manual Transmission!
 pub fn compute_injection_plan(
     out: &DrivingOutputs,
     brake_to_reverse: bool,
     fwd_speed_ms: f32,
     mt_preset: ShiftPreset,
+    mt_direct_bridge: bool,
+    mt_enabled: bool,
 ) -> InjectionPlan {
     let mut vals = [None; SLOTS];
     let mut pad = 0u32;
@@ -184,7 +191,9 @@ pub fn compute_injection_plan(
     let mut extra_hb: f32 = 0.0;
     if let Some(b) = out.brake {
         let b = b.clamp(0.0, 1.0);
-        if !brake_to_reverse && fwd_speed_ms <= 0.45 && b > 0.05 {
+        // When Manual Transmission itself is enabled, it already prevents auto-reverse in 1st gear
+        // and needs the true brake pedal at standstill (burnouts, Park lockout, stopping creep).
+        if !mt_enabled && !brake_to_reverse && fwd_speed_ms <= 0.45 && b > 0.05 {
             // Hold vehicle stopped via handbrake instead of shifting into GTA auto-reverse.
             vals[4] = Some(0.0);
             vals[12] = Some(0.0);
@@ -221,49 +230,59 @@ pub fn compute_injection_plan(
         pad |= PAD_BIT_VIEW;
     }
 
-    // Manual Transmission paddle shift & clutch mapping via dedicated `INPUT_FRONTEND_*` slots ONLY
-    // (zero `CPadDevice` button bits -> zero conflict with GTA VI driving controls!).
-    let up = out.btn(ButtonRole::ShiftUp);
-    let dn = out.btn(ButtonRole::ShiftDown);
-    match mt_preset {
-        ShiftPreset::LbRb => {
-            if up {
-                vals[14] = Some(1.0);
+    // Legacy fallback ONLY when `viper-manual-transmission` direct export bridge is NOT connected.
+    // While the Direct MT Bridge is live, shifts & analog clutch go straight via `g.call_export`
+    // with zero conflict and zero double-shifting!
+    if !mt_direct_bridge && mt_preset != ShiftPreset::Off {
+        let up = out.btn(ButtonRole::ShiftUp);
+        let dn = out.btn(ButtonRole::ShiftDown);
+        match mt_preset {
+            ShiftPreset::LbRb => {
+                if up {
+                    vals[14] = Some(1.0);
+                }
+                if dn {
+                    vals[13] = Some(1.0);
+                }
             }
-            if dn {
-                vals[13] = Some(1.0);
+            ShiftPreset::CircleSquare => {
+                if up {
+                    vals[15] = Some(1.0);
+                }
+                if dn {
+                    vals[16] = Some(1.0);
+                }
             }
+            ShiftPreset::DpadUpDown => {
+                if up {
+                    vals[17] = Some(1.0);
+                }
+                if dn {
+                    vals[18] = Some(1.0);
+                }
+            }
+            ShiftPreset::Off => {}
         }
-        ShiftPreset::CircleSquare => {
-            if up {
-                vals[15] = Some(1.0);
-            }
-            if dn {
-                vals[16] = Some(1.0);
-            }
-        }
-        ShiftPreset::DpadUpDown => {
-            if up {
-                vals[17] = Some(1.0);
-            }
-            if dn {
-                vals[18] = Some(1.0);
-            }
-        }
-        ShiftPreset::Off => {}
-    }
 
-    // Clutch pedal (>35% depressed) drives `INPUT_FRONTEND_LS` ONLY (never blasts GTA's L3 horn!).
-    if mt_preset != ShiftPreset::Off && out.clutch.unwrap_or(0.0) > 0.35 {
-        vals[19] = Some(1.0);
+        // Legacy clutch fallback (>35% depressed) for older MT builds.
+        if out.clutch.unwrap_or(0.0) > 0.35 {
+            vals[19] = Some(1.0);
+        }
     }
 
     InjectionPlan { slots: vals, pad_mask: pad, pad_steer, pad_lt, pad_rt }
 }
 
 /// Publishes live driving outputs to the hook atomics.
-pub fn publish(out: &DrivingOutputs, brake_to_reverse: bool, fwd_speed_ms: f32, mt_preset: ShiftPreset) {
-    let plan = compute_injection_plan(out, brake_to_reverse, fwd_speed_ms, mt_preset);
+pub fn publish(
+    out: &DrivingOutputs,
+    brake_to_reverse: bool,
+    fwd_speed_ms: f32,
+    mt_preset: ShiftPreset,
+    mt_direct_bridge: bool,
+    mt_enabled: bool,
+) {
+    let plan = compute_injection_plan(out, brake_to_reverse, fwd_speed_ms, mt_preset, mt_direct_bridge, mt_enabled);
     for (i, v) in plan.slots.iter().enumerate() {
         set_slot(i, *v);
     }
@@ -618,9 +637,9 @@ mod tests {
             handbrake: None,
             buttons: 1 << (ButtonRole::ShiftUp as u32),
         };
-        // Stopped (0.1 m/s) with brake_to_reverse = false -> brake=0, handbrake=0.8
-        // ShiftUp & Clutch emit ONLY INPUT_FRONTEND_* slots (zero conflicting CPadDevice bits!).
-        let plan = compute_injection_plan(&out, false, 0.1, ShiftPreset::LbRb);
+        // Stopped (0.1 m/s) with brake_to_reverse = false, legacy fallback (direct bridge off)
+        // -> brake=0, handbrake=0.8; ShiftUp & Clutch emit ONLY INPUT_FRONTEND_* slots.
+        let plan = compute_injection_plan(&out, false, 0.1, ShiftPreset::LbRb, false, false);
         assert_eq!(plan.slots[4], Some(0.0));
         assert_eq!(plan.slots[5], Some(0.8));
         assert_eq!(plan.slots[14], Some(1.0)); // INPUT_FRONTEND_RB Shift Up
@@ -631,8 +650,22 @@ mod tests {
         assert_eq!(plan.pad_steer, Some(0.25));
         assert_eq!(plan.pad_mask, 0, "ShiftUp/Clutch/Handbrake must never set conflicting CPadDevice bits");
 
+        // Direct MT Bridge active -> suppresses ALL legacy INPUT_FRONTEND_* shift & clutch slots
+        // (zero double-shifting!) AND preserves real brake pedal at standstill for MT!
+        let plan_direct = compute_injection_plan(&out, false, 0.1, ShiftPreset::LbRb, true, true);
+        assert_eq!(plan_direct.slots[4], Some(0.8));
+        assert_eq!(plan_direct.slots[20], Some(0.8));
+        assert_eq!(plan_direct.pad_lt, Some(0.8));
+        assert_eq!(plan_direct.slots[13], None);
+        assert_eq!(plan_direct.slots[14], None);
+        assert_eq!(plan_direct.slots[15], None);
+        assert_eq!(plan_direct.slots[16], None);
+        assert_eq!(plan_direct.slots[17], None);
+        assert_eq!(plan_direct.slots[18], None);
+        assert_eq!(plan_direct.slots[19], None);
+
         // Rolling (12.0 m/s) with brake_to_reverse = false -> normal brake=0.8 on both ActionState and CPadDevice LT
-        let plan_fast = compute_injection_plan(&out, false, 12.0, ShiftPreset::CircleSquare);
+        let plan_fast = compute_injection_plan(&out, false, 12.0, ShiftPreset::CircleSquare, false, false);
         assert_eq!(plan_fast.slots[4], Some(0.8));
         assert_eq!(plan_fast.slots[20], Some(0.8));
         assert_eq!(plan_fast.pad_lt, Some(0.8));
@@ -640,7 +673,7 @@ mod tests {
         assert_eq!(plan_fast.pad_mask, 0);
 
         // ShiftPreset::Off suppresses MT shift & clutch slots cleanly
-        let plan_off = compute_injection_plan(&out, true, 0.0, ShiftPreset::Off);
+        let plan_off = compute_injection_plan(&out, true, 0.0, ShiftPreset::Off, false, false);
         assert_eq!(plan_off.slots[13], None);
         assert_eq!(plan_off.slots[14], None);
         assert_eq!(plan_off.slots[19], None);

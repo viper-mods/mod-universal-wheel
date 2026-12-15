@@ -63,7 +63,7 @@ impl AxisRole {
     }
 }
 
-/// The 7 bindable wheel/shifter/button-box digital actions.
+/// The 19 bindable wheel/shifter/button-box digital actions (7 driving + 9 H-pattern gears + 3 MT toggles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum ButtonRole {
@@ -74,10 +74,24 @@ pub enum ButtonRole {
     LookBehind = 4,
     Camera = 5,
     Headlights = 6,
+    GearReverse = 7,
+    Gear1 = 8,
+    Gear2 = 9,
+    Gear3 = 10,
+    Gear4 = 11,
+    Gear5 = 12,
+    Gear6 = 13,
+    Gear7 = 14,
+    Gear8 = 15,
+    TransMode = 16,
+    RangeToggle = 17,
+    SplitterToggle = 18,
 }
 
 impl ButtonRole {
-    pub const ALL: [ButtonRole; 7] = [
+    pub const COUNT: usize = 19;
+
+    pub const ALL: [ButtonRole; 19] = [
         ButtonRole::ShiftUp,
         ButtonRole::ShiftDown,
         ButtonRole::Handbrake,
@@ -85,7 +99,61 @@ impl ButtonRole {
         ButtonRole::LookBehind,
         ButtonRole::Camera,
         ButtonRole::Headlights,
+        ButtonRole::GearReverse,
+        ButtonRole::Gear1,
+        ButtonRole::Gear2,
+        ButtonRole::Gear3,
+        ButtonRole::Gear4,
+        ButtonRole::Gear5,
+        ButtonRole::Gear6,
+        ButtonRole::Gear7,
+        ButtonRole::Gear8,
+        ButtonRole::TransMode,
+        ButtonRole::RangeToggle,
+        ButtonRole::SplitterToggle,
     ];
+
+    /// General wheel/button-box actions shown in the `Bind Buttons` submenu.
+    pub const GENERAL: [ButtonRole; 10] = [
+        ButtonRole::ShiftUp,
+        ButtonRole::ShiftDown,
+        ButtonRole::Handbrake,
+        ButtonRole::Horn,
+        ButtonRole::LookBehind,
+        ButtonRole::Camera,
+        ButtonRole::Headlights,
+        ButtonRole::TransMode,
+        ButtonRole::RangeToggle,
+        ButtonRole::SplitterToggle,
+    ];
+
+    /// Direct H-pattern shifter gate buttons (`R`, `1..=8`) shown in the `H-Pattern Shifter` submenu.
+    pub const SHIFTER: [ButtonRole; 9] = [
+        ButtonRole::GearReverse,
+        ButtonRole::Gear1,
+        ButtonRole::Gear2,
+        ButtonRole::Gear3,
+        ButtonRole::Gear4,
+        ButtonRole::Gear5,
+        ButtonRole::Gear6,
+        ButtonRole::Gear7,
+        ButtonRole::Gear8,
+    ];
+
+    pub fn h_gear(self) -> Option<i8> {
+        match self {
+            ButtonRole::GearReverse => Some(-1),
+            ButtonRole::Gear1 => Some(1),
+            ButtonRole::Gear2 => Some(2),
+            ButtonRole::Gear3 => Some(3),
+            ButtonRole::Gear4 => Some(4),
+            ButtonRole::Gear5 => Some(5),
+            ButtonRole::Gear6 => Some(6),
+            ButtonRole::Gear7 => Some(7),
+            ButtonRole::Gear8 => Some(8),
+            _ => None,
+        }
+    }
 
     pub fn key(self) -> &'static str {
         match self {
@@ -96,6 +164,18 @@ impl ButtonRole {
             ButtonRole::LookBehind => "look_behind",
             ButtonRole::Camera => "camera",
             ButtonRole::Headlights => "headlights",
+            ButtonRole::GearReverse => "gear_r",
+            ButtonRole::Gear1 => "gear_1",
+            ButtonRole::Gear2 => "gear_2",
+            ButtonRole::Gear3 => "gear_3",
+            ButtonRole::Gear4 => "gear_4",
+            ButtonRole::Gear5 => "gear_5",
+            ButtonRole::Gear6 => "gear_6",
+            ButtonRole::Gear7 => "gear_7",
+            ButtonRole::Gear8 => "gear_8",
+            ButtonRole::TransMode => "trans_mode",
+            ButtonRole::RangeToggle => "range_toggle",
+            ButtonRole::SplitterToggle => "splitter_toggle",
         }
     }
 
@@ -108,21 +188,36 @@ impl ButtonRole {
             ButtonRole::LookBehind => "Look Behind",
             ButtonRole::Camera => "Camera Switch",
             ButtonRole::Headlights => "Headlights",
+            ButtonRole::GearReverse => "Reverse (R)",
+            ButtonRole::Gear1 => "1st Gear",
+            ButtonRole::Gear2 => "2nd Gear",
+            ButtonRole::Gear3 => "3rd Gear",
+            ButtonRole::Gear4 => "4th Gear",
+            ButtonRole::Gear5 => "5th Gear",
+            ButtonRole::Gear6 => "6th Gear",
+            ButtonRole::Gear7 => "7th Gear",
+            ButtonRole::Gear8 => "8th Gear",
+            ButtonRole::TransMode => "MT Auto / Manual Mode",
+            ButtonRole::RangeToggle => "MT Range Box (Hi/Lo)",
+            ButtonRole::SplitterToggle => "MT Splitter (Hi/Lo)",
         }
     }
 }
 
-/// Matches `Manual Transmission`'s controller shift presets so wheel paddles work out of the box.
+/// Controls how wheel paddles, H-shifter gates, and analog clutch bridge to `Manual Transmission`.
+/// When `viper-manual-transmission` v0.4.22+ is detected, any non-`Off` setting automatically uses
+/// the Direct Cross-Mod Bridge (`g.call_export`) and suppresses legacy `INPUT_FRONTEND_*` slots so
+/// wheel buttons work even when MT's controller preset is `Off` — with zero double-shifting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShiftPreset {
-    /// LB = Shift Down, RB = Shift Up (matches MT `LB / RB` preset).
+    /// Direct MT Bridge when MT v0.4.22+ is live; falls back to LB / RB on older MT builds.
     #[default]
     LbRb = 0,
-    /// X / Square = Shift Down, B / Circle = Shift Up (matches MT `B / X` preset).
+    /// Direct MT Bridge when MT v0.4.22+ is live; falls back to B / X on older MT builds.
     CircleSquare = 1,
-    /// D-Pad Down = Shift Down, D-Pad Up = Shift Up (matches MT `D-Pad Up / Down` preset).
+    /// Direct MT Bridge when MT v0.4.22+ is live; falls back to D-Pad Up / Down on older MT builds.
     DpadUpDown = 2,
-    /// Disabled (do not emit `INPUT_FRONTEND_*` shift/clutch events).
+    /// Disabled (do not call Manual Transmission exports or emit `INPUT_FRONTEND_*` shift slots).
     Off = 3,
 }
 
@@ -147,9 +242,9 @@ impl ShiftPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::LbRb => "LB / RB",
-            Self::CircleSquare => "B / X",
-            Self::DpadUpDown => "D-Pad U/D",
+            Self::LbRb => "Auto (Direct MT)",
+            Self::CircleSquare => "Direct + B/X Fallback",
+            Self::DpadUpDown => "Direct + D-Pad Fallback",
             Self::Off => "Off (No MT)",
         }
     }
@@ -249,7 +344,7 @@ pub const STEER_LOCK_OPTIONS: [u16; 6] = [180, 270, 360, 540, 720, 900];
 pub struct Config {
     pub enabled: bool,
     pub axes: [Option<AxisBind>; 5],
-    pub buttons: [Option<ButtonBind>; 7],
+    pub buttons: [Option<ButtonBind>; ButtonRole::COUNT],
     /// Physical wheel rotation angle mapped to full GTA steering lock (`180..=900`, default `360`).
     /// Effective gain is `(900 / steer_lock_deg) * (steer_sens_pct / 100)`, so a 900° Moza base
     /// set to `360°` hits full GTA lock at ±180° turn without needing 2.5 rotations.
@@ -290,7 +385,7 @@ impl Default for Config {
         Self {
             enabled: false,
             axes: [None; 5],
-            buttons: [None; 7],
+            buttons: [None; ButtonRole::COUNT],
             steer_lock_deg: 360,
             steer_sens_pct: 100,
             steer_deadzone_pct: 2,
@@ -320,6 +415,10 @@ impl Default for Config {
 impl Config {
     pub fn has_any_binding(&self) -> bool {
         self.axes.iter().any(Option::is_some) || self.buttons.iter().any(Option::is_some)
+    }
+
+    pub fn has_any_h_shifter_binding(&self) -> bool {
+        ButtonRole::SHIFTER.iter().any(|&r| self.buttons[r as usize].is_some())
     }
 
     pub fn effective_steer_gain(&self) -> f32 {
@@ -594,6 +693,17 @@ pub struct DrivingOutputs {
 impl DrivingOutputs {
     pub fn btn(&self, role: ButtonRole) -> bool {
         (self.buttons & (1u32 << (role as u32))) != 0
+    }
+
+    /// Returns the currently engaged H-pattern shifter gate (`-1` = Reverse, `1..=8` = forward),
+    /// or `None` when all bound H-shifter gates are released (Neutral).
+    pub fn active_h_gear(&self) -> Option<i8> {
+        for role in ButtonRole::SHIFTER {
+            if self.btn(role) {
+                return role.h_gear();
+            }
+        }
+        None
     }
 }
 
@@ -999,6 +1109,11 @@ impl LearnSession {
                 LearnResult::Pending
             }
             LearnKind::Button { role, initial_down } => {
+                // Drop buttons from `initial_down` once released so re-engaging an initially held
+                // shifter gate or button binds cleanly without restarting the learn session.
+                initial_down.retain(|&(dk, btn)| {
+                    devices::find_device(devs, dk).map(|d| d.button_down(btn)).unwrap_or(false)
+                });
                 for d in devs {
                     for &b in &d.pressed {
                         if !initial_down.contains(&(d.key, b)) {
@@ -1372,5 +1487,52 @@ mod tests {
         assert_eq!(reloaded.ffb_rumble_pct, 20);
         assert_eq!(reloaded.ffb_impact_pct, 100);
         assert!(!reloaded.ffb_invert);
+    }
+
+    #[test]
+    fn h_shifter_and_mt_button_bindings_round_trip_and_resolve_active_gear() {
+        let mut cfg = Config::default();
+        assert!(!cfg.has_any_h_shifter_binding());
+        let shifter = DeviceKey { vid: 0x046D, pid: 0xC24F, occ: 0 };
+        cfg.buttons[ButtonRole::GearReverse as usize] = Some(ButtonBind { dev: shifter, button: 18 });
+        cfg.buttons[ButtonRole::Gear1 as usize] = Some(ButtonBind { dev: shifter, button: 12 });
+        cfg.buttons[ButtonRole::Gear6 as usize] = Some(ButtonBind { dev: shifter, button: 17 });
+        cfg.buttons[ButtonRole::TransMode as usize] = Some(ButtonBind { dev: shifter, button: 4 });
+        cfg.buttons[ButtonRole::RangeToggle as usize] = Some(ButtonBind { dev: shifter, button: 5 });
+        cfg.buttons[ButtonRole::SplitterToggle as usize] = Some(ButtonBind { dev: shifter, button: 6 });
+        assert!(cfg.has_any_h_shifter_binding());
+
+        let kv = cfg.to_kv();
+        let mut reloaded = Config::default();
+        reloaded.apply_kv(|k| kv.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+        assert_eq!(reloaded, cfg);
+
+        let dev_with = |pressed: Vec<u32>| {
+            alloc::vec![InputDevice {
+                key: shifter,
+                name: String::from("Logitech Shifter"),
+                backend: Backend::Hid,
+                tag: String::from("vid_046d&pid_c24f"),
+                axes: Vec::new(),
+                button_count: 24,
+                pressed,
+                live: true,
+                reports: 1,
+                note: String::new(),
+            }]
+        };
+        assert_eq!(compute(&reloaded, &dev_with(alloc::vec![])).active_h_gear(), None);
+        assert_eq!(compute(&reloaded, &dev_with(alloc::vec![18])).active_h_gear(), Some(-1));
+        assert_eq!(compute(&reloaded, &dev_with(alloc::vec![12])).active_h_gear(), Some(1));
+        assert_eq!(compute(&reloaded, &dev_with(alloc::vec![17])).active_h_gear(), Some(6));
+
+        // Re-engaging a button that was initially held down binds cleanly after release!
+        let mut learn = LearnSession::start_button(ButtonRole::Gear1, &dev_with(alloc::vec![12]), 1000);
+        assert_eq!(learn.step(&dev_with(alloc::vec![12]), 1050), LearnResult::Pending);
+        assert_eq!(learn.step(&dev_with(alloc::vec![]), 1100), LearnResult::Pending);
+        assert_eq!(
+            learn.step(&dev_with(alloc::vec![12]), 1150),
+            LearnResult::BoundButton(ButtonRole::Gear1, ButtonBind { dev: shifter, button: 12 })
+        );
     }
 }

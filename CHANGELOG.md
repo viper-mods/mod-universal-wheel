@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.3
+
+- **New: Direct Cross-Mod Bridge to Manual Transmission (`viper-manual-transmission` v0.4.22+):**
+  - Wheel shift paddles, H-pattern shifters, and analog clutch pedals now talk **directly** to **Manual Transmission** over VIper's inter-mod export bus (`g.call_export`) — working out of the box even when Manual Transmission's Controller Preset is left `Off`, and automatically suppressing legacy `INPUT_FRONTEND_*` shift/clutch slots so wheel buttons **never double-shift** even if you also use a controller preset!
+  - **250 Hz hardware button edge capture + 60 Hz bridge dispatch**: fast paddle flicks are latched on the 4 ms USB reader thread and dispatched every 16 ms so quick taps are never dropped.
+  - **Full H-Pattern Shifter support (`Universal Wheel -> H-Pattern Shifter (R / 1-8)`)**: bind Reverse (`R`) and `1st`–`8th` gear gates via Press-to-Bind on any USB shifter (Logitech Driving Force Shifter, Thrustmaster TH8A/TH8S, Moza HGP, Fanatec SQ, generic USB shifters). Leaving all gates released smoothly shifts to Neutral (with 25 ms switch-bounce debounce), and pushing into a gate slightly before pressing the clutch automatically engages the instant the clutch crosses the bite point. Hybrid setups with both an H-shifter and wheel paddles work side by side!
+  - **True Analog Clutch Pedal**: feeds your USB clutch pedal (`0.0–1.0`) directly into Manual Transmission's `set_clutch` export with progressive bite-point slip, stall relief while feathering, full disengagement/free-revving, and guaranteed same-tick clutch-before-shift ordering (plus new **Clutch Invert** and **Clutch Deadzone** options in-game under **Tuning & Calibration**).
+  - **Extra Manual Transmission wheel/button-box bindings**: added Press-to-Bind support for **MT Auto / Manual Mode**, **MT Range Box (Hi/Lo)**, and **MT Splitter (Hi/Lo)** in **Bind Buttons** and the Launcher UI (`viper_universal_wheel.ui.html`).
+  - Preserves automatic legacy `INPUT_FRONTEND_*` fallback if paired with an older Manual Transmission build (< v0.4.22).
+
 ## v0.1.2
 
 - **New: Universal DirectInput8 Force Feedback (FFB) for all PID wheelbases:**

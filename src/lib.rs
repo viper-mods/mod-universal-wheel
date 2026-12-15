@@ -10,6 +10,7 @@ mod hid;
 mod inject;
 mod mapping;
 mod menu;
+mod mt_bridge;
 mod winmm;
 mod worker;
 
@@ -25,8 +26,9 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.2";
+const MOD_VERSION: &str = "0.1.3";
 const TICK_MS: u64 = 80;
+const MT_TICK_MS: u64 = 16;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 static WAS_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -81,6 +83,18 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "btn_look_behind",
         "btn_camera",
         "btn_headlights",
+        "btn_gear_r",
+        "btn_gear_1",
+        "btn_gear_2",
+        "btn_gear_3",
+        "btn_gear_4",
+        "btn_gear_5",
+        "btn_gear_6",
+        "btn_gear_7",
+        "btn_gear_8",
+        "btn_trans_mode",
+        "btn_range_toggle",
+        "btn_splitter_toggle",
         "ffb_enabled",
         "ffb_strength_pct",
         "ffb_centering_pct",
@@ -95,6 +109,35 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
+    let now = g.now_ms();
+    let driving = WAS_DRIVING.load(Ordering::Acquire) && !viper_rt::bus::any_menu_blocking(now);
+    let (enabled, has_bind, preset, has_clutch, has_h) = {
+        let st = state.borrow();
+        (
+            st.cfg.enabled,
+            st.cfg.has_any_binding(),
+            st.cfg.mt_shift_preset,
+            st.cfg.axes[crate::mapping::AxisRole::Clutch as usize].is_some(),
+            st.cfg.has_any_h_shifter_binding(),
+        )
+    };
+    let active = driving && enabled && has_bind;
+    let btn_edges = if active {
+        worker::take_button_edges()
+    } else {
+        worker::clear_button_edges();
+        0
+    };
+    let out = if active {
+        worker::latest_outputs()
+    } else {
+        crate::mapping::DrivingOutputs::default()
+    };
+    let mut st = state.borrow_mut();
+    st.mt.tick(g, now, active, preset, has_clutch, has_h, &out, btn_edges);
 }
 
 fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
@@ -272,11 +315,18 @@ fn register(m: &mut Mod) {
             test_hook::tick_log(g);
             Ok(Flow::Continue)
         });
+        let st_mt = st_start.clone();
+        let _ = g.every(MT_TICK_MS, move |g| {
+            mt_bridge_tick(g, &st_mt);
+            Ok(Flow::Continue)
+        });
         Ok(())
     });
 
-    m.on_unload(|_g| {
+    let st_unload = state.clone();
+    m.on_unload(move |g| {
         viper::log!("universal-wheel: unloading — stopping USB reader and restoring hooks");
+        st_unload.borrow_mut().mt.release_on_unload(g);
         worker::set_driving_state(false, 0.0);
         inject::uninstall();
         worker::stop();

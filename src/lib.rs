@@ -26,7 +26,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.3";
+const MOD_VERSION: &str = "0.1.4";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 
@@ -36,20 +36,40 @@ static DRIVE_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_DRIVE_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 fn load_config(g: &Game<'_>, m_settings: &[(String, String)]) -> Config {
-    let mut cfg = Config::default();
-    let pairs = g.store().with_prefix("wheel.");
-    cfg.apply_kv(|k| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
-    // Apply `[mod]` TOML overrides from the VIper Launcher HTML settings UI (`mods/viper_universal_wheel.toml`).
-    cfg.apply_kv(|k| m_settings.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+    let store = g.store();
+    let pairs = store.with_prefix("wheel.");
+    let (cfg, snaps) = Config::load_merged(&pairs, m_settings);
+    // Persist updated Launcher TOML snapshot baseline (and any migrated config) so future launches
+    // only apply keys the player actually edits in the Launcher UI — never wiping in-game bindings!
+    let mut dirty = false;
+    for (k, v) in snaps {
+        if pairs.iter().find(|(pk, _)| *pk == k).map(|(_, pv)| pv.as_str()) != Some(v.as_str()) {
+            let _ = store.set(&k, &v);
+            dirty = true;
+        }
+    }
+    if dirty {
+        if let Err(e) = store.save() {
+            viper::log!("universal-wheel: failed to save config snapshot: {e}");
+        }
+    }
     cfg
 }
 
-pub(crate) fn save_config(g: &Game<'_>, cfg: &Config) {
+pub(crate) fn save_config(g: &Game<'_>, cfg: &Config) -> bool {
     let store = g.store();
     for (k, v) in cfg.to_kv() {
-        let _ = store.set(&k, &v);
+        if let Err(e) = store.set(&k, &v) {
+            viper::log!("universal-wheel: store.set({k}) failed: {e}");
+        }
     }
-    let _ = store.save();
+    match store.save() {
+        Ok(()) => true,
+        Err(e) => {
+            viper::log!("universal-wheel: failed to save bindings/settings to store.txt: {e}");
+            false
+        }
+    }
 }
 
 fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
@@ -70,6 +90,7 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "handbrake_invert",
         "combined_pedals",
         "brake_to_reverse",
+        "mt_direct_bridge",
         "mt_shift_preset",
         "axis_steer",
         "axis_throttle",
@@ -114,12 +135,12 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
 fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     let now = g.now_ms();
     let driving = WAS_DRIVING.load(Ordering::Acquire) && !viper_rt::bus::any_menu_blocking(now);
-    let (enabled, has_bind, preset, has_clutch, has_h) = {
+    let (enabled, has_bind, direct_bridge, has_clutch, has_h) = {
         let st = state.borrow();
         (
             st.cfg.enabled,
             st.cfg.has_any_binding(),
-            st.cfg.mt_shift_preset,
+            st.cfg.mt_direct_bridge,
             st.cfg.axes[crate::mapping::AxisRole::Clutch as usize].is_some(),
             st.cfg.has_any_h_shifter_binding(),
         )
@@ -137,7 +158,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
         crate::mapping::DrivingOutputs::default()
     };
     let mut st = state.borrow_mut();
-    st.mt.tick(g, now, active, preset, has_clutch, has_h, &out, btn_edges);
+    st.mt.tick(g, now, active, direct_bridge, has_clutch, has_h, &out, btn_edges);
 }
 
 fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
@@ -288,10 +309,12 @@ fn register(m: &mut Mod) {
     m.on_start(move |g| -> Result<()> {
         let cfg = load_config(g, &toml_settings);
         let hooks_note = inject::install();
+        let (ax_n, btn_n, h_n) = cfg.binding_counts();
         viper::log!(
-            "universal-wheel: v{MOD_VERSION} started (enabled={}, bindings={}, hooks: {hooks_note})",
+            "universal-wheel: v{MOD_VERSION} started (enabled={}, bindings={} [axes={ax_n}/5, btns={btn_n}, h_gears={h_n}], mt_bridge={}, hooks: {hooks_note})",
             cfg.enabled,
-            cfg.has_any_binding()
+            cfg.has_any_binding(),
+            cfg.mt_direct_bridge
         );
         {
             let mut st = st_start.borrow_mut();

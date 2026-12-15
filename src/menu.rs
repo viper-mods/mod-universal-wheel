@@ -69,10 +69,8 @@ impl WheelMenu {
 
     fn main_rows(st: &WheelState, devs: &[InputDevice]) -> Vec<Row> {
         let dev_summary = devices::summary_line(devs);
-        let bound_axes = st.cfg.axes.iter().filter(|a| a.is_some()).count();
-        let bound_gen = ButtonRole::GENERAL.iter().filter(|&&r| st.cfg.buttons[r as usize].is_some()).count();
-        let bound_h = ButtonRole::SHIFTER.iter().filter(|&&r| st.cfg.buttons[r as usize].is_some()).count();
-        let mt_status = mt_bridge::status_label(st.cfg.mt_shift_preset);
+        let (bound_axes, bound_gen, bound_h) = st.cfg.binding_counts();
+        let mt_status = mt_bridge::status_label(st.cfg.mt_direct_bridge);
         let enabled_desc = if st.cfg.enabled && !st.cfg.has_any_binding() {
             "On, but no axes bound yet. Open Bind Axes to map your wheel & pedals."
         } else if st.cfg.enabled {
@@ -93,12 +91,15 @@ impl WheelMenu {
                 .detail(if bound_h > 0 { format!("{bound_h} bound") } else { String::from(mt_status) })
                 .description("Direct Manual Transmission bridge: bind R & 1st-8th H-shifter gates (all released = Neutral)"),
             Row::submenu("Tuning & Calibration")
-                .description("Steering lock, sensitivity, deadzones, linearity, invert, Clutch & MT Bridge mode"),
+                .description("Steering lock, sensitivity, deadzones, linearity, invert, Clutch & Direct MT Bridge"),
             Row::submenu("Force Feedback (FFB)")
                 .detail(if st.cfg.ffb_enabled { format!("{}%", st.cfg.ffb_strength_pct) } else { String::from("Off") })
                 .description("DirectInput8 FFB: strength, centering/drift, road rumble, impacts, invert & test pulse"),
             Row::submenu("Detected Devices & Live Axes")
                 .description("Inspect all connected USB wheels/pedals, live values & dump diagnostic log"),
+            Row::action("Save Bindings & Settings")
+                .detail(format!("{bound_axes}ax/{}btn", bound_gen + bound_h))
+                .description("Bindings auto-save on every bind; press Enter anytime to force-save to store.txt"),
         ]
     }
 
@@ -156,6 +157,10 @@ impl WheelMenu {
             rows.push(Row::action(role.label()).detail(val).description(desc));
         }
         rows.push(
+            Row::action("Save Bindings Now")
+                .description("Bindings auto-save on every bind; press Enter to confirm save to store.txt"),
+        );
+        rows.push(
             Row::action("Clear Wheel Button Bindings")
                 .description("Unbind paddles, Handbrake, Horn, Look Behind, Camera, Headlights & MT toggles"),
         );
@@ -163,11 +168,22 @@ impl WheelMenu {
     }
 
     fn shifter_rows(st: &WheelState) -> Vec<Row> {
-        let mt_status = mt_bridge::status_label(st.cfg.mt_shift_preset);
+        let mt_status = mt_bridge::status_label(st.cfg.mt_direct_bridge);
+        let status_desc = if !st.cfg.mt_direct_bridge {
+            "Direct MT Bridge is Off. Turn it On above to shift Manual Transmission with paddles & H-shifter."
+        } else if mt_bridge::is_live() && !mt_bridge::is_mt_enabled() {
+            "Connected, but Manual Transmission is currently Off! Enable Manual Transmission in its menu."
+        } else if mt_bridge::is_live() {
+            "Direct link active: wheel paddles, H-shifter & analog clutch control Manual Transmission directly."
+        } else {
+            "Manual Transmission v0.4.22+ not detected on bus yet. Enter to re-check."
+        };
         let mut rows = vec![
-            Row::action("Manual Transmission Bridge")
+            Row::toggle("Direct MT Bridge", st.cfg.mt_direct_bridge)
+                .description("On (Recommended): send paddles, H-shifter & analog clutch directly to Manual Transmission"),
+            Row::action("MT Bridge Status")
                 .detail(mt_status)
-                .description("Direct link to Manual Transmission (paddles, H-shifter & analog clutch). Enter: re-check"),
+                .description(status_desc),
         ];
         for role in ButtonRole::SHIFTER {
             let learning_this = matches!(
@@ -188,6 +204,10 @@ impl WheelMenu {
             };
             rows.push(Row::action(role.label()).detail(val).description(desc));
         }
+        rows.push(
+            Row::action("Save Bindings Now")
+                .description("Bindings auto-save on every bind; press Enter to confirm save to store.txt"),
+        );
         rows.push(
             Row::action("Clear H-Shifter Bindings")
                 .description("Unbind all H-pattern shifter gates (Reverse and 1st-8th gears)"),
@@ -232,9 +252,11 @@ impl WheelMenu {
                 .description("For older single-axis wheels where Gas (+) and Brake (-) share one axis"),
             Row::toggle("Brake-to-Reverse", cfg.brake_to_reverse)
                 .description("On: normal GTA brake-then-reverse. Off: brake stops without auto-reverse"),
-            Row::action("Manual Transmission Mode")
+            Row::toggle("Direct MT Bridge", cfg.mt_direct_bridge)
+                .description("On (Recommended): direct Manual Transmission link for paddles, H-shifter & clutch"),
+            Row::action("Legacy MT Fallback")
                 .detail(cfg.mt_shift_preset.label())
-                .description("Enter: cycle Direct MT Bridge (recommended, zero double-shift), legacy fallback, or Off"),
+                .description("Only used for older Manual Transmission (< v0.4.22); ignored when Direct Bridge is live"),
             Row::action("Re-Calibrate Resting Centers")
                 .description("Take feet off pedals, center wheel & press Enter to capture neutral resting values"),
         ]
@@ -402,17 +424,23 @@ impl MenuHandler for WheelMenu {
                     let mut st = self.state.borrow_mut();
                     st.learn = None;
                     st.cfg.buttons[role as usize] = Some(bind);
+                    if role.is_mt_role() {
+                        st.cfg.mt_direct_bridge = true;
+                        if !st.cfg.enabled {
+                            st.cfg.enabled = true;
+                        }
+                    }
                     let cfg_copy = st.cfg.clone();
                     drop(st);
-                    save_config(g, &cfg_copy);
+                    let saved = save_config(g, &cfg_copy);
                     worker::publish_config(&cfg_copy);
                     viper::log!(
-                        "universal-wheel: bound btn {} -> {} btn={}",
+                        "universal-wheel: bound btn {} -> {} btn={} (saved={saved})",
                         role.key(),
                         bind.dev.encode(),
                         bind.button
                     );
-                    let _ = g.notify(&format!("Bound {}: {}", role.label(), bind.short_label()));
+                    let _ = g.notify(&format!("Bound & saved {}: {}", role.label(), bind.short_label()));
                     self.refresh_current_page(menu);
                     return;
                 }
@@ -479,6 +507,18 @@ impl MenuHandler for WheelMenu {
                     let devs = worker::latest_devices();
                     menu.push(Page::new(PAGE_DEVICES, "USB Devices", Self::devices_rows(&devs)));
                 }
+                (PAGE_MAIN, 8) => {
+                    let cfg_copy = self.state.borrow().cfg.clone();
+                    let (ax, gen, h) = cfg_copy.binding_counts();
+                    let ok = save_config(g, &cfg_copy);
+                    let msg = if ok {
+                        format!("Saved {ax} axes, {gen} buttons & {h} H-gears!")
+                    } else {
+                        String::from("Save failed — check viper_universal_wheel.log")
+                    };
+                    let _ = g.notify(&msg);
+                    self.refresh_current_page(menu);
+                }
                 (PAGE_AXES, r) if r < AxisRole::ALL.len() => {
                     let role = AxisRole::ALL[r];
                     let devs = worker::latest_devices();
@@ -530,6 +570,17 @@ impl MenuHandler for WheelMenu {
                     self.refresh_current_page(menu);
                 }
                 (PAGE_BUTTONS, r) if r == ButtonRole::GENERAL.len() => {
+                    let cfg_copy = self.state.borrow().cfg.clone();
+                    let (ax, gen, h) = cfg_copy.binding_counts();
+                    let ok = save_config(g, &cfg_copy);
+                    let msg = if ok {
+                        format!("Saved {ax} axes, {gen} buttons & {h} H-gears!")
+                    } else {
+                        String::from("Save failed — check viper_universal_wheel.log")
+                    };
+                    let _ = g.notify(&msg);
+                }
+                (PAGE_BUTTONS, r) if r == ButtonRole::GENERAL.len() + 1 => {
                     let cfg_copy = {
                         let mut st = self.state.borrow_mut();
                         st.learn = None;
@@ -543,17 +594,19 @@ impl MenuHandler for WheelMenu {
                     let _ = g.notify("Cleared wheel button bindings.");
                     self.refresh_current_page(menu);
                 }
-                (PAGE_SHIFTER, 0) => {
+                (PAGE_SHIFTER, 1) => {
                     let status = {
                         let mut st = self.state.borrow_mut();
-                        st.mt.probe_if_due(g, now, true);
-                        mt_bridge::status_label(st.cfg.mt_shift_preset)
+                        if st.cfg.mt_direct_bridge {
+                            st.mt.probe_if_due(g, now, true);
+                        }
+                        mt_bridge::status_label(st.cfg.mt_direct_bridge)
                     };
                     let _ = g.notify(&format!("Manual Transmission Bridge: {status}"));
                     self.refresh_current_page(menu);
                 }
-                (PAGE_SHIFTER, r) if r >= 1 && r <= ButtonRole::SHIFTER.len() => {
-                    let role = ButtonRole::SHIFTER[r - 1];
+                (PAGE_SHIFTER, r) if r >= 2 && r < 2 + ButtonRole::SHIFTER.len() => {
+                    let role = ButtonRole::SHIFTER[r - 2];
                     let devs = worker::latest_devices();
                     let mut st = self.state.borrow_mut();
                     let already = matches!(
@@ -571,7 +624,18 @@ impl MenuHandler for WheelMenu {
                     }
                     self.refresh_current_page(menu);
                 }
-                (PAGE_SHIFTER, r) if r == ButtonRole::SHIFTER.len() + 1 => {
+                (PAGE_SHIFTER, r) if r == 2 + ButtonRole::SHIFTER.len() => {
+                    let cfg_copy = self.state.borrow().cfg.clone();
+                    let (ax, gen, h) = cfg_copy.binding_counts();
+                    let ok = save_config(g, &cfg_copy);
+                    let msg = if ok {
+                        format!("Saved {ax} axes, {gen} buttons & {h} H-gears!")
+                    } else {
+                        String::from("Save failed — check viper_universal_wheel.log")
+                    };
+                    let _ = g.notify(&msg);
+                }
+                (PAGE_SHIFTER, r) if r == 3 + ButtonRole::SHIFTER.len() => {
                     let cfg_copy = {
                         let mut st = self.state.borrow_mut();
                         st.learn = None;
@@ -629,11 +693,10 @@ impl MenuHandler for WheelMenu {
                                     st.cfg.clutch_deadzone_pct = 0;
                                 }
                             }
-                            13 => {
-                                st.cfg.mt_shift_preset = st.cfg.mt_shift_preset.next();
-                                st.mt.request_reprobe();
-                            }
                             14 => {
+                                st.cfg.mt_shift_preset = st.cfg.mt_shift_preset.next();
+                            }
+                            15 => {
                                 let devs = worker::latest_devices();
                                 let n = st.cfg.recalibrate_resting_centers(&devs);
                                 for line in st.cfg.diagnostic_lines() {
@@ -731,12 +794,20 @@ impl MenuHandler for WheelMenu {
                     let mut st = self.state.borrow_mut();
                     match (page, row) {
                         (PAGE_MAIN, 0) => st.cfg.enabled = on,
+                        (PAGE_SHIFTER, 0) => {
+                            st.cfg.mt_direct_bridge = on;
+                            st.mt.request_reprobe();
+                        }
                         (PAGE_TUNING, 4) => st.cfg.steer_invert = on,
                         (PAGE_TUNING, 5) => st.cfg.throttle_invert = on,
                         (PAGE_TUNING, 7) => st.cfg.brake_invert = on,
                         (PAGE_TUNING, 9) => st.cfg.clutch_invert = on,
                         (PAGE_TUNING, 11) => st.cfg.combined_pedals = on,
                         (PAGE_TUNING, 12) => st.cfg.brake_to_reverse = on,
+                        (PAGE_TUNING, 13) => {
+                            st.cfg.mt_direct_bridge = on;
+                            st.mt.request_reprobe();
+                        }
                         (PAGE_FFB, 0) => st.cfg.ffb_enabled = on,
                         (PAGE_FFB, 6) => st.cfg.ffb_invert = on,
                         _ => {}

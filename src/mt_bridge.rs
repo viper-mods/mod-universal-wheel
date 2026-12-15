@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering::*};
 use viper::events::Args;
 use viper::Game;
 
-use crate::mapping::{ButtonRole, DrivingOutputs, ShiftPreset};
+use crate::mapping::{ButtonRole, DrivingOutputs};
 
 /// Exact Cargo package name registered on VIper's inter-mod bus by `mod-manual-transmission`.
 pub const MT_MODULE: &str = "viper-manual-transmission";
@@ -46,8 +46,8 @@ pub fn is_mt_enabled() -> bool {
     MT_BRIDGE_LIVE.load(Acquire) && MT_ENABLED.load(Acquire)
 }
 
-pub fn status_label(preset: ShiftPreset) -> &'static str {
-    if preset == ShiftPreset::Off {
+pub fn status_label(direct_enabled: bool) -> &'static str {
+    if !direct_enabled {
         return "Off (Disabled)";
     }
     if is_live() {
@@ -87,6 +87,7 @@ pub struct MtBridgeState {
     pub last_sent_clutch: f32,
     pub last_clutch_send_ms: u64,
     pub logged_connect: bool,
+    pub shift_log_count: u8,
 }
 
 impl Default for MtBridgeState {
@@ -109,6 +110,7 @@ impl MtBridgeState {
             last_sent_clutch: 0.0,
             last_clutch_send_ms: 0,
             logged_connect: false,
+            shift_log_count: 0,
         }
     }
 
@@ -217,10 +219,13 @@ impl MtBridgeState {
         let cur_h_gate = if has_h_shifter_bind { out.active_h_gear() } else { None };
         if !self.was_driving {
             self.was_driving = true;
-            // Sync to physical shifter position on car entry so we never fire a surprise grind.
+            self.shift_log_count = 0;
+            // Sync to physical shifter position on car entry / menu close so we never fire a
+            // surprise grind; if already sitting in a gear gate, allow synchromesh retry as soon
+            // as the driver presses the clutch pedal.
             self.last_h_gate = cur_h_gate;
             self.neutral_pending_since_ms = 0;
-            self.h_gate_engaged = true;
+            self.h_gate_engaged = cur_h_gate.is_none();
         } else if has_h_shifter_bind {
             match (self.last_h_gate, cur_h_gate) {
                 (prev, Some(g)) if prev != Some(g) => {
@@ -278,18 +283,20 @@ impl MtBridgeState {
     }
 
     /// Executes one full live bridge tick against `viper-manual-transmission`.
+    /// Independent of legacy `mt_shift_preset` so users who disabled legacy `INPUT_FRONTEND_*`
+    /// presets still get full Direct MT Bridge support out of the box.
     pub fn tick(
         &mut self,
         g: &Game<'_>,
         now_ms: u64,
         driving: bool,
-        preset: ShiftPreset,
+        direct_bridge_enabled: bool,
         has_clutch_bind: bool,
         has_h_shifter_bind: bool,
         out: &DrivingOutputs,
         btn_edges: u32,
     ) {
-        if preset == ShiftPreset::Off {
+        if !direct_bridge_enabled {
             if self.last_sent_clutch > 0.0 && self.bridge_live {
                 let _ = g.call_export(MT_MODULE, "set_clutch", &Args::new().with(0.0f32));
                 self.last_sent_clutch = 0.0;
@@ -315,24 +322,50 @@ impl MtBridgeState {
                         break;
                     }
                 }
-                MtAction::ShiftUp => {
-                    if g.call_export(MT_MODULE, "shift_up", &Args::new()).is_err() {
+                MtAction::ShiftUp => match g.call_export(MT_MODULE, "shift_up", &Args::new()) {
+                    Ok(res) => {
+                        if self.shift_log_count < 12 {
+                            self.shift_log_count += 1;
+                            viper::log!(
+                                "universal-wheel: mt bridge shift_up -> gear={} ok={}",
+                                res.int(0).unwrap_or(0),
+                                res.bool(1).unwrap_or(false)
+                            );
+                        }
+                    }
+                    Err(_) => {
                         self.set_probe_result(false, false, now_ms);
                         break;
                     }
-                }
-                MtAction::ShiftDown => {
-                    if g.call_export(MT_MODULE, "shift_down", &Args::new()).is_err() {
+                },
+                MtAction::ShiftDown => match g.call_export(MT_MODULE, "shift_down", &Args::new()) {
+                    Ok(res) => {
+                        if self.shift_log_count < 12 {
+                            self.shift_log_count += 1;
+                            viper::log!(
+                                "universal-wheel: mt bridge shift_down -> gear={} ok={}",
+                                res.int(0).unwrap_or(0),
+                                res.bool(1).unwrap_or(false)
+                            );
+                        }
+                    }
+                    Err(_) => {
                         self.set_probe_result(false, false, now_ms);
                         break;
                     }
-                }
+                },
                 MtAction::SetGear(gear) => match g.call_export(MT_MODULE, "set_gear", &Args::new().with(gear as i64)) {
                     Ok(res) => {
                         let actual = res.int(0).unwrap_or(0) as i8;
                         let ok = res.bool(1).unwrap_or(false);
                         if ok || actual == gear {
                             self.h_gate_engaged = true;
+                        }
+                        if self.shift_log_count < 12 {
+                            self.shift_log_count += 1;
+                            viper::log!(
+                                "universal-wheel: mt bridge set_gear({gear}) -> gear={actual} ok={ok}"
+                            );
                         }
                     }
                     Err(_) => {
@@ -341,7 +374,15 @@ impl MtBridgeState {
                     }
                 },
                 MtAction::ToggleMode => {
-                    let _ = g.call_export(MT_MODULE, "toggle_mode", &Args::new());
+                    if let Ok(res) = g.call_export(MT_MODULE, "toggle_mode", &Args::new()) {
+                        if self.shift_log_count < 12 {
+                            self.shift_log_count += 1;
+                            viper::log!(
+                                "universal-wheel: mt bridge toggle_mode -> {}",
+                                res.str(0).unwrap_or("?")
+                            );
+                        }
+                    }
                 }
                 MtAction::ToggleRange => {
                     let _ = g.call_export(MT_MODULE, "toggle_range", &Args::new());
@@ -442,5 +483,66 @@ mod tests {
             st.plan_step(1000, true, false, false, &out, edges),
             alloc::vec![MtAction::ToggleMode, MtAction::ToggleRange, MtAction::ToggleSplitter]
         );
+    }
+
+    #[test]
+    fn moza_r9_high_buttons_113_to_119_and_paddles_13_14_work_even_with_legacy_preset_off() {
+        use crate::devices::{Backend, DeviceKey, InputDevice};
+        use crate::mapping::{self, ButtonBind, Config, ShiftPreset};
+        use alloc::string::String;
+
+        let moza = DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 };
+        let mut cfg = Config::default();
+        cfg.enabled = true;
+        cfg.mt_shift_preset = ShiftPreset::Off; // Legacy preset Off!
+        assert!(cfg.mt_direct_bridge, "Direct MT Bridge must stay On independently of legacy preset");
+        cfg.buttons[ButtonRole::ShiftDown as usize] = Some(ButtonBind { dev: moza, button: 13 });
+        cfg.buttons[ButtonRole::ShiftUp as usize] = Some(ButtonBind { dev: moza, button: 14 });
+        cfg.buttons[ButtonRole::GearReverse as usize] = Some(ButtonBind { dev: moza, button: 113 });
+        cfg.buttons[ButtonRole::Gear1 as usize] = Some(ButtonBind { dev: moza, button: 114 });
+        cfg.buttons[ButtonRole::Gear2 as usize] = Some(ButtonBind { dev: moza, button: 115 });
+        cfg.buttons[ButtonRole::Gear6 as usize] = Some(ButtonBind { dev: moza, button: 119 });
+
+        let dev = |pressed: Vec<u32>| {
+            alloc::vec![InputDevice {
+                key: moza,
+                name: String::from("MOZA R9 Base"),
+                backend: Backend::Hid,
+                tag: String::from("vid_346e&pid_0002&mi_02"),
+                axes: Vec::new(),
+                button_count: 128,
+                pressed,
+                live: true,
+                reports: 1,
+                note: String::new(),
+            }]
+        };
+
+        let mut st = MtBridgeState::new();
+        // Start driving with H-shifter in Neutral -> then slot into 1st (btn 114) -> 2nd (115) -> R (113) -> paddle up (14)!
+        let o0 = mapping::compute(&cfg, &dev(alloc::vec![]));
+        assert!(st.plan_step(1000, true, false, true, &o0, 0).is_empty());
+
+        let o1 = mapping::compute(&cfg, &dev(alloc::vec![114]));
+        assert_eq!(st.plan_step(1020, true, false, true, &o1, o1.buttons & !o0.buttons), alloc::vec![MtAction::SetGear(1)]);
+
+        let o2 = mapping::compute(&cfg, &dev(alloc::vec![115]));
+        assert_eq!(st.plan_step(1040, true, false, true, &o2, o2.buttons & !o1.buttons), alloc::vec![MtAction::SetGear(2)]);
+
+        let o6 = mapping::compute(&cfg, &dev(alloc::vec![119]));
+        assert_eq!(st.plan_step(1060, true, false, true, &o6, o6.buttons & !o2.buttons), alloc::vec![MtAction::SetGear(6)]);
+
+        let or = mapping::compute(&cfg, &dev(alloc::vec![113]));
+        assert_eq!(st.plan_step(1080, true, false, true, &or, or.buttons & !o6.buttons), alloc::vec![MtAction::SetGear(-1)]);
+
+        // Pull to Neutral + paddle Shift Up (btn 14) & Shift Down (btn 13).
+        assert!(st.plan_step(1100, true, false, true, &o0, 0).is_empty());
+        assert_eq!(st.plan_step(1130, true, false, true, &o0, 0), alloc::vec![MtAction::SetGear(0)]);
+
+        let o_up = mapping::compute(&cfg, &dev(alloc::vec![14]));
+        assert_eq!(st.plan_step(1150, true, false, true, &o_up, o_up.buttons), alloc::vec![MtAction::ShiftUp]);
+
+        let o_dn = mapping::compute(&cfg, &dev(alloc::vec![13]));
+        assert_eq!(st.plan_step(1170, true, false, true, &o_dn, o_dn.buttons), alloc::vec![MtAction::ShiftDown]);
     }
 }

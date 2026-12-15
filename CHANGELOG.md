@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.4
+
+- **Fixed: Direct Manual Transmission Bridge disabled by old `MT Paddle Preset = Off` configs:**
+  - Separated **Direct MT Bridge** (`mt_direct_bridge`, **On** by default) from the legacy `INPUT_FRONTEND_*` fallback preset (`mt_shift_preset`). Players upgrading from v0.1.1–v0.1.3 who previously turned off the legacy paddle preset now get working wheel paddles, H-pattern shifter (`R / 1–8`, including high button indices like MOZA R9 buttons `113–119`), analog clutch, and Mode/Range/Splitter buttons immediately on launch — with zero double-shifting.
+  - Binding any paddle, H-shifter gate, or MT button automatically enables **Direct MT Bridge** (and **Wheel & Pedals** if off), and closing the menu with an H-shifter already resting in a gear gate now cleanly engages the instant the clutch pedal is pressed (without any surprise grind on entry).
+  - Added live diagnostic logging for the first 12 bridge shifts per driving session in `viper-universal-wheel.log`.
+- **Fixed: In-game axis, button & H-shifter bindings wiped on restart when Launcher UI settings existed:**
+  - Previously, saving any slider in the VIper Launcher UI (`viper_universal_wheel.ui.html`) wrote empty `axis_* = ""` / `btn_* = ""` placeholders and `enabled = false` to `mods/viper_universal_wheel.toml`, which overwrote `mods/viper-universal-wheel/store.txt` on every startup and cleared all in-game bindings.
+  - Replaced startup loading with snapshot-diff merging (`Config::load_merged`): all saved in-game axis, button, and H-shifter bindings in `store.txt` now persist across every restart, empty TOML placeholders never clear bindings, and editing a slider in the Launcher UI only applies the specific slider(s) you changed.
+  - Updated `viper_universal_wheel.ui.html` to stop writing empty `axis_*` / `btn_*` placeholders and added an explicit **Save Bindings & Settings** button (with axis/button/H-gear confirmation toast) in the in-game menu alongside automatic save-on-bind.
+
 ## v0.1.3
 
 - **New: Direct Cross-Mod Bridge to Manual Transmission (`viper-manual-transmission` v0.4.22+):**

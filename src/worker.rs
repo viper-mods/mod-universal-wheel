@@ -74,6 +74,7 @@ static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
     ffb_impact_pct: 100,
+    ffb_rpm_vib_pct: 0,
     ffb_invert: false,
     nitro_strength_pct: 100,
     hf8_udp_enabled: false,
@@ -96,6 +97,7 @@ static SHARED_TELEM: TryCell<Telemetry> = TryCell::new(Telemetry {
     d_pitch: 0.0,
     collided: false,
     airborne: false,
+    rpm_norm: 0.0,
     seq: 0,
 });
 static SNAPSHOT: TryCell<Vec<InputDevice>> = TryCell::new(Vec::new());
@@ -211,6 +213,7 @@ static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
     ffb_impact_pct: 100,
+    ffb_rpm_vib_pct: 0,
     ffb_invert: false,
     nitro_strength_pct: 100,
     hf8_udp_enabled: false,
@@ -235,7 +238,7 @@ pub fn poll_fallback() {
                 eng.trigger_test_pulse();
             }
             let force_rescan = ffb::take_rescan_req();
-            let telem = SHARED_TELEM.try_with(|t| *t).unwrap_or_default();
+            let telem = SHARED_TELEM.with_spin(|t| *t).unwrap_or_default();
             let wheel_pos = out.steer.unwrap_or(0.0);
             let ffb_out = eng.step(FfbSettings::from_config(c), &telem, wheel_pos, 0.08);
             let pref = c.axes[AxisRole::Steering as usize].map(|b| b.dev);
@@ -352,6 +355,7 @@ mod imp {
         let mut ffb_eng = FfbEngine::new();
         let mut ffb_dev = DirectInputFfb::new();
         let mut last_tick_ms = ffb::now_ms();
+        let mut last_telem = Telemetry::default();
         while !STOP.load(Acquire) {
             let out = poll_once(&mut local_cfg, &mut last_gen);
             let now = ffb::now_ms();
@@ -366,9 +370,11 @@ mod imp {
                 ffb_eng.trigger_test_pulse();
             }
             let force_rescan = ffb::take_rescan_req();
-            let telem = SHARED_TELEM.try_with(|t| *t).unwrap_or_default();
+            if let Some(t) = SHARED_TELEM.with_spin(|t| *t) {
+                last_telem = t;
+            }
             let wheel_pos = out.steer.unwrap_or(0.0);
-            let ffb_out = ffb_eng.step(FfbSettings::from_config(&local_cfg), &telem, wheel_pos, dt_s);
+            let ffb_out = ffb_eng.step(FfbSettings::from_config(&local_cfg), &last_telem, wheel_pos, dt_s);
             let pref_dev = local_cfg.axes[AxisRole::Steering as usize].map(|b| b.dev);
             ffb_dev.apply(&ffb_out, pref_dev, local_cfg.ffb_enabled, force_rescan);
 

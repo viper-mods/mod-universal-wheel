@@ -551,6 +551,28 @@ fn derive_gear_and_rpm(inp: &ForzaTelemetryInput, prev_gear: u8) -> (u8, f32) {
     (gear, rpm.clamp(IDLE_RPM, MAX_RPM))
 }
 
+/// Estimates normalized engine RPM (`0.0..=1.0`, `1.0` = redline) from speed, throttle, clutch & gear
+/// using the exact same curve as the HF8 Pro UDP telemetry stream so wheel FFB & HF8 stay 1:1 synced.
+pub fn estimate_rpm_norm(
+    speed_ms: f32,
+    fwd_speed_ms: f32,
+    throttle: f32,
+    clutch: f32,
+    gear_hint: Option<i8>,
+    prev_gear: u8,
+) -> (u8, f32) {
+    let inp = ForzaTelemetryInput {
+        speed_ms,
+        fwd_speed_ms,
+        throttle,
+        clutch,
+        gear_hint,
+        ..ForzaTelemetryInput::default()
+    };
+    let (g, rpm) = derive_gear_and_rpm(&inp, prev_gear);
+    (g, (rpm / 7500.0).clamp(0.0, 1.0))
+}
+
 /// Stateless one-shot encoder (convenience wrapper over [`Hf8CueTracker::new`]).
 pub fn encode_fh5_packet(inp: &ForzaTelemetryInput) -> [u8; FH5_PACKET_LEN] {
     let mut trk = Hf8CueTracker::new();
@@ -944,6 +966,7 @@ mod tests {
             center_boost_pct: 0,
             rumble_pct: 0,
             impact_pct: 100,
+            rpm_vib_pct: 0,
             invert: false,
         };
 

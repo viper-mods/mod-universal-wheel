@@ -59,6 +59,8 @@ pub struct Telemetry {
     pub collided: bool,
     /// True when vehicle appears airborne / unloaded off ground.
     pub airborne: bool,
+    /// Normalized engine RPM (`0.0..=1.0`, `1.0` = redline) for High-RPM FFB vibration.
+    pub rpm_norm: f32,
     /// Monotonic counter incremented on each fresh game-thread telemetry sample.
     pub seq: u32,
 }
@@ -72,6 +74,7 @@ pub struct FfbSettings {
     pub center_boost_pct: u16,
     pub rumble_pct: u8,
     pub impact_pct: u16,
+    pub rpm_vib_pct: u8,
     pub invert: bool,
 }
 
@@ -84,6 +87,7 @@ impl FfbSettings {
             center_boost_pct: cfg.ffb_center_boost_pct.min(200),
             rumble_pct: cfg.ffb_rumble_pct.min(100),
             impact_pct: cfg.ffb_impact_pct.min(200),
+            rpm_vib_pct: cfg.ffb_rpm_vib_pct.min(100),
             invert: cfg.ffb_invert,
         }
     }
@@ -100,6 +104,7 @@ pub struct FfbOutput {
     pub damper: f32,
     pub rumble: f32,
     pub impact: f32,
+    pub rpm_vib: f32,
     /// True if effect should be running; false if effect should be zeroed & stopped.
     pub active: bool,
 }
@@ -110,6 +115,7 @@ pub struct FfbEngine {
     wheel_vel: f32,
     rumble_phase: f32,
     rumble_env: f32,
+    rpm_phase: f32,
     impact_amp: f32,
     impact_sign: f32,
     impact_elapsed_s: f32,
@@ -138,6 +144,7 @@ impl FfbEngine {
             wheel_vel: 0.0,
             rumble_phase: 0.0,
             rumble_env: 0.0,
+            rpm_phase: 0.0,
             impact_amp: 0.0,
             impact_sign: 1.0,
             impact_elapsed_s: 10.0,
@@ -429,12 +436,30 @@ impl FfbEngine {
         };
         let impact = (crash_force + curb_force).clamp(-0.95, 0.95);
 
-        // Smooth base torque gently (keeps DD feel silky) while keeping impacts & rumble crisp.
+        // 6. Opt-in High-RPM / Redline Engine Harmonic Vibration (silent when parked or <= 78% RPM).
+        let rpm_gain = (cfg.rpm_vib_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let rpm_n = if telem.rpm_norm.is_finite() { telem.rpm_norm.clamp(0.0, 1.0) } else { 0.0 };
+        let rpm_vib = if rpm_gain > 0.0 && speed > 1.0 && rpm_n > 0.78 {
+            let over = ((rpm_n - 0.78) / 0.22).clamp(0.0, 1.0);
+            let freq_hz = 32.0 + over * 20.0; // 32 Hz -> 52 Hz crisp redline buzz
+            self.rpm_phase += dt * freq_hz * 2.0 * core::f32::consts::PI;
+            if self.rpm_phase > 628.3185 {
+                self.rpm_phase -= 628.3185;
+            }
+            let wave = sin_f32(self.rpm_phase) * 0.75 + sin_f32(self.rpm_phase * 2.0) * 0.25;
+            // Progressive ramp (smooth entry at 78%, crisp redline warning at 100%).
+            let amp = (0.25 * over + 0.75 * over * over) * 0.18 * rpm_gain;
+            (wave * amp).clamp(-0.20, 0.20)
+        } else {
+            0.0
+        };
+
+        // Smooth base torque gently (keeps DD feel silky) while keeping impacts, rumble & RPM crisp.
         let base = centering + counter_steer + damper;
         let smooth_alpha = (dt * 35.0).clamp(0.12, 0.75);
         self.smoothed_force += (base - self.smoothed_force) * smooth_alpha;
 
-        let mut total = (self.smoothed_force + rumble + impact) * master;
+        let mut total = (self.smoothed_force + rumble + impact + rpm_vib) * master;
         if !total.is_finite() {
             total = 0.0;
         }
@@ -450,6 +475,7 @@ impl FfbEngine {
             damper,
             rumble,
             impact,
+            rpm_vib,
             active: true,
         }
     }
@@ -1608,6 +1634,7 @@ mod tests {
             center_boost_pct: 0,
             rumble_pct: 100,
             impact_pct: 100,
+            rpm_vib_pct: 0,
             invert: false,
         }
     }
@@ -1627,6 +1654,7 @@ mod tests {
             d_pitch: 0.0,
             collided: false,
             airborne: false,
+            rpm_norm: 0.0,
             seq,
         }
     }
@@ -1767,6 +1795,7 @@ mod tests {
             d_pitch: f32::NAN,
             collided: true,
             airborne: false,
+            rpm_norm: f32::NAN,
             seq: 2,
         };
         let safe = eng.step(cfg, &nan_telem, f32::NAN, f32::NAN);
@@ -1921,5 +1950,44 @@ mod tests {
             last = eng.step(cfg, &road_telem(10.0, 0.0, i), 0.0, 0.016);
         }
         assert!(last.impact.abs() < 0.03, "curb bump jolt should decay crisply: {:?}", last);
+    }
+
+    #[test]
+    fn high_rpm_redline_vibration_ramps_above_78_pct_and_is_silent_when_parked_or_low_rpm() {
+        let mut eng = FfbEngine::new();
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+        cfg.rpm_vib_pct = 100;
+
+        // Parked (speed = 0) at 95% RPM -> completely silent.
+        let mut parked_rev = road_telem(0.0, 0.0, 1);
+        parked_rev.rpm_norm = 0.95;
+        assert_eq!(eng.step(cfg, &parked_rev, 0.0, 0.016).rpm_vib, 0.0);
+
+        // Moving at low/mid RPM (<= 78%) -> completely silent.
+        let mut low_rpm = road_telem(18.0, 0.0, 2);
+        low_rpm.rpm_norm = 0.72;
+        assert_eq!(eng.step(cfg, &low_rpm, 0.0, 0.016).rpm_vib, 0.0);
+
+        // Opt-in 0% setting at redline -> completely silent.
+        let mut cfg_off = cfg;
+        cfg_off.rpm_vib_pct = 0;
+        let mut redline = road_telem(25.0, 0.0, 3);
+        redline.rpm_norm = 0.98;
+        assert_eq!(eng.step(cfg_off, &redline, 0.0, 0.016).rpm_vib, 0.0);
+
+        // Moving at redline with rpm_vib_pct = 100% -> crisp periodic buzz safely bounded.
+        let mut peak = 0.0f32;
+        for i in 4..=20 {
+            let mut t = road_telem(25.0, 0.0, i);
+            t.rpm_norm = 0.98;
+            let out = eng.step(cfg, &t, 0.0, 0.008);
+            peak = peak.max(out.rpm_vib.abs());
+            assert!(out.rpm_vib.abs() <= 0.2001);
+            assert!(out.magnitude.abs() <= DI_FFNOMINALMAX);
+        }
+        assert!(peak > 0.08, "expected tactile high-RPM buzz near redline: peak={peak}");
     }
 }

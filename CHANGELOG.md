@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.8-beta.3
+
+- **Fixed: Wheel FFB dropping / falling out of sync with game & HF8 Pro in `v0.1.8-beta.2`**:
+  - Fixed a lock-contention race in `worker.rs` where `SHARED_TELEM.try_with(...).unwrap_or_default()` returned `Telemetry { driving: false }` whenever the 250 Hz FFB worker collided with the 60 Hz game-thread telemetry write — resetting all active wheel impact/curb/rumble envelopes and calling `IDirectInputEffect::Stop()` on the wheelbase while the HF8 Pro kept running uninterrupted.
+  - The FFB worker now uses `with_spin` and preserves `last_telem` across ticks, keeping DirectInput8 wheel FFB and HF8 Pro 100% locked together.
+- **New: Opt-In High-RPM / Redline Wheel FFB Vibration (`ffb_rpm_vib_pct`, `0%`–`100%`, default `0%`)**:
+  - Adds a subtle, progressive high-frequency engine harmonic buzz (32–52 Hz) above ~78% RPM ramping smoothly toward redline — completely silent when parked or at low RPM.
+  - Configurable in **Force Feedback (FFB)** in-game (`0%`–`100%`) and `viper_universal_wheel.ui.html`, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`.
+
 ## v0.1.8-beta.2
 
 - **Improved: 1:1 Wheel-Synced HF8 Pro / NLR HFS Telemetry (`Hf8CueTracker`)**:

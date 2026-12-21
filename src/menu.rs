@@ -47,6 +47,7 @@ pub struct WheelState {
     pub telem_seq: u32,
     pub hf8_was_active: bool,
     pub hf8_tracker: udp_telemetry::Hf8CueTracker,
+    pub est_gear: u8,
 }
 
 impl WheelState {
@@ -69,6 +70,7 @@ impl WheelState {
             telem_seq: 0,
             hf8_was_active: false,
             hf8_tracker: udp_telemetry::Hf8CueTracker::new(),
+            est_gear: 1,
         }
     }
 }
@@ -317,6 +319,9 @@ impl WheelMenu {
             Row::action("Impact / Curb FFB")
                 .detail(format!("{}%", cfg.ffb_impact_pct))
                 .description("Enter: cycle 0%..200% crash, collision & sidewalk/curb FFB jolt strength (100% default)"),
+            Row::action("High-RPM Vibration")
+                .detail(format!("{}%", cfg.ffb_rpm_vib_pct))
+                .description("Enter: cycle 0%..100% subtle wheel buzz above 78% RPM to redline (0% default; silent parked)"),
             Row::toggle("Invert FFB Direction", cfg.ffb_invert)
                 .description("Flip FFB torque polarity if your wheel pulls away from center instead of centering"),
             Row::action("Test FFB Pulse")
@@ -843,7 +848,11 @@ impl MenuHandler for WheelMenu {
                                 st.cfg.ffb_impact_pct = step20_boost(st.cfg.ffb_impact_pct);
                                 should_save = true;
                             }
-                            8 => {
+                            7 => {
+                                st.cfg.ffb_rpm_vib_pct = step10(st.cfg.ffb_rpm_vib_pct);
+                                should_save = true;
+                            }
+                            9 => {
                                 if !st.cfg.ffb_enabled {
                                     note = Some(String::from("Enable Force Feedback first to run Test FFB Pulse."));
                                 } else {
@@ -965,7 +974,7 @@ impl MenuHandler for WheelMenu {
                             st.mt.request_reprobe();
                         }
                         (PAGE_FFB, 0) => st.cfg.ffb_enabled = on,
-                        (PAGE_FFB, 7) => st.cfg.ffb_invert = on,
+                        (PAGE_FFB, 8) => st.cfg.ffb_invert = on,
                         (PAGE_HF8, 0) => {
                             st.cfg.hf8_udp_enabled = on;
                             if !on {

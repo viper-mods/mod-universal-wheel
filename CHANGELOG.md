@@ -1,29 +1,16 @@
 # Changelog
 
-## v0.1.8-beta.3
+## v0.1.8
 
-- **Fixed: Wheel FFB dropping / falling out of sync with game & HF8 Pro in `v0.1.8-beta.2`**:
-  - Fixed a lock-contention race in `worker.rs` where `SHARED_TELEM.try_with(...).unwrap_or_default()` returned `Telemetry { driving: false }` whenever the 250 Hz FFB worker collided with the 60 Hz game-thread telemetry write — resetting all active wheel impact/curb/rumble envelopes and calling `IDirectInputEffect::Stop()` on the wheelbase while the HF8 Pro kept running uninterrupted.
-  - The FFB worker now uses `with_spin` and preserves `last_telem` across ticks, keeping DirectInput8 wheel FFB and HF8 Pro 100% locked together.
+- **New: Opt-In Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry (Forza Horizon 5 "Data Out" 324-byte, 60 Hz)**:
+  - Broadcasts full 324-byte Forza Horizon 5 "Data Out" UDP packets at 60 Hz (`ws2_32.dll` dynamically loaded via PEB/`LoadLibraryW`, zero static PE imports) to `127.0.0.1:5300` (NLR HFS default Forza Horizon 5 port; IP & port configurable).
+  - Stateful **1:1 wheel-synced `Hf8CueTracker`** sharing the exact same thresholds, left/right directionality, and decay envelopes as the wheel's `FfbEngine`: true centripetal lateral G-force (`-v_fwd * yaw_rate` in Forza's exact coordinate convention), 60–140 ms crash impulses, 55–80 ms directional curb/sidewalk pulses (`SurfaceRumble`, `WheelOnRumbleStrip`, `NormalizedSuspensionTravel`), smooth RPM/gear curve with hysteresis, and zero standstill jitter.
+  - Added **HF8 Pro / HFS Telemetry** submenu in-game (including **Test HF8 Pulse** to verify all 8 zones while parked!) and a dedicated **HF8 Pro / NLR HFS Telemetry (UDP)** card in `viper_universal_wheel.ui.html` (off by default, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`).
 - **New: Opt-In High-RPM / Redline Wheel FFB Vibration (`ffb_rpm_vib_pct`, `0%`–`100%`, default `0%`)**:
   - Adds a subtle, progressive high-frequency engine harmonic buzz (32–52 Hz) above ~78% RPM ramping smoothly toward redline — completely silent when parked or at low RPM.
   - Configurable in **Force Feedback (FFB)** in-game (`0%`–`100%`) and `viper_universal_wheel.ui.html`, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`.
-
-## v0.1.8-beta.2
-
-- **Improved: 1:1 Wheel-Synced HF8 Pro / NLR HFS Telemetry (`Hf8CueTracker`)**:
-  - Replaced raw noisy 1-frame `dv / dt` spikes with a stateful **1:1 wheel-synced cue tracker** sharing the exact same thresholds, left/right directionality, and decay envelopes as the wheel's `FfbEngine`:
-    - **True centripetal lateral G-force** (`-v_fwd * yaw_rate` from vehicle heading delta `d_yaw`) in Forza's exact coordinate convention (`+X` right / turning left, `-X` left / turning right) so seat bolsters load smoothly through every gripped corner.
-    - **60–140 ms crash impulses** & **55–80 ms directional curb/sidewalk pulses** held long enough for HF8 Pro ERM motors to spin up in exact lockstep with the steering wheel (with matching left/right `SurfaceRumble`, `WheelOnRumbleStrip`, and `NormalizedSuspensionTravel` compression).
-    - **Quiet smooth asphalt & zero standstill jitter**: low-pass filtered steady G-forces, reduced baseline smooth-road rumble (`0.025`), and gear-shift hysteresis to eliminate phantom gear-shift kicks.
-  - Updated default NLR HFS Forza Horizon 5 UDP port to **`5300`** (`127.0.0.1:5300`, confirmed on NLR HFS).
-
-## v0.1.8-beta.1
-
-- **New: Opt-In Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry (Forza Horizon 5 "Data Out" 324-byte, 60 Hz)**:
-  - Broadcasts full 324-byte Forza Horizon 5 "Data Out" UDP packets at 60 Hz (`ws2_32.dll` dynamically loaded via PEB/`LoadLibraryW`, zero static PE imports) to `127.0.0.1:4123` (NLR HFS default Forza Horizon 5 port; IP & port configurable).
-  - Feeds real GTA VI telemetry into all 8 HF8 Pro zones: `IsRaceOn`, smooth RPM/gear curve, 3-axis local G-forces + crash spikes, per-corner directional curb/sidewalk `SurfaceRumble` & `WheelOnRumbleStrip`, tire slip ratios, wheel rotation speed, suspension travel, speed, steering, and pedals.
-  - Added **HF8 Pro / HFS Telemetry** submenu in-game (including **Test HF8 Pulse** to test all 8 zones while parked!) and a dedicated **HF8 Pro / NLR HFS Telemetry (UDP)** card in `viper_universal_wheel.ui.html` (off by default, persisted across `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`).
+- **Fixed: Wheel FFB telemetry lock-contention race (`worker.rs`)**:
+  - Replaced `SHARED_TELEM.try_with(...).unwrap_or_default()` with `with_spin` + `last_telem` retention so the 250 Hz DirectInput8 FFB worker never resets active wheel envelopes or stops the effect during 60 Hz game-thread telemetry updates, keeping wheel FFB and HF8 Pro 100% locked together.
 
 ## v0.1.7
 

@@ -117,7 +117,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.8-beta.1</span></h1>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.8-beta.2</span></h1>
       <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
@@ -381,7 +381,7 @@
     </div>
     <div class="card-body">
       <p class="note" style="margin-bottom:10px;">
-        <strong>2-Step NLR HFS Setup (HF8 Pro):</strong> 1) Open <strong>Next Level Racing HFS</strong> and select the <strong>Forza Horizon 5</strong> profile (default UDP port <code>4123</code>). 2) Enable <strong>HF8 Pro / NLR HFS Telemetry</strong> below and drive (or use <em>HF8 Pro / HFS &rarr; Test HF8 Pulse</em> in-game)! Also compatible with SimHub ShakeIt Motors (Forza Horizon 5).
+        <strong>2-Step NLR HFS Setup (HF8 Pro):</strong> 1) Open <strong>Next Level Racing HFS</strong> and select the <strong>Forza Horizon 5</strong> profile (default UDP port <code>5300</code>). 2) Enable <strong>HF8 Pro / NLR HFS Telemetry</strong> below and drive (or use <em>HF8 Pro / HFS &rarr; Test HF8 Pulse</em> in-game)! Also compatible with SimHub ShakeIt Motors (Forza Horizon 5).
       </p>
       <div class="row">
         <div class="row-info">
@@ -393,11 +393,11 @@
       <div class="row">
         <div class="row-info">
           <strong>Target IP &amp; Port</strong>
-          <span>Default <code>127.0.0.1</code> port <code>4123</code> (NLR HFS default for Forza Horizon 5; SimHub typically uses <code>5300</code> or <code>5301</code>).</span>
+          <span>Default <code>127.0.0.1</code> port <code>5300</code> (NLR HFS Forza Horizon 5 default; alternate ports: <code>4123</code>, <code>5301</code>, <code>5555</code>).</span>
         </div>
         <div class="ctrl">
           <input type="text" id="hf8_udp_ip" value="127.0.0.1" style="width:112px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-family:monospace;font-size:12px;" />
-          <input type="number" id="hf8_udp_port" min="1024" max="65535" step="1" value="4123" style="width:74px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-family:monospace;font-size:12px;" />
+          <input type="number" id="hf8_udp_port" min="1024" max="65535" step="1" value="5300" style="width:74px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-family:monospace;font-size:12px;" />
         </div>
       </div>
       <div class="row">
@@ -483,7 +483,7 @@
     nitro_strength_pct: 100,
     hf8_udp_enabled: false,
     hf8_udp_ip: "127.0.0.1",
-    hf8_udp_port: 4123,
+    hf8_udp_port: 5300,
     hf8_udp_intensity_pct: 100,
     axis_steer: "",
     axis_throttle: "",
@@ -718,7 +718,7 @@
     m.nitro_strength_pct = Number($("nitro_strength_pct").value);
     m.hf8_udp_enabled = $("hf8_udp_enabled").checked;
     m.hf8_udp_ip = ($("hf8_udp_ip").value || "127.0.0.1").trim();
-    m.hf8_udp_port = Number($("hf8_udp_port").value) || 4123;
+    m.hf8_udp_port = Number($("hf8_udp_port").value) || 5300;
     m.hf8_udp_intensity_pct = Number($("hf8_udp_intensity_pct").value);
     // Never write empty placeholder strings for unset axis/button bindings into TOML
     // so editing Launcher tuning sliders never shadows in-game `store.txt` bindings.

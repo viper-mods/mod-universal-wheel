@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.8-beta.2
+
+- **Improved: 1:1 Wheel-Synced HF8 Pro / NLR HFS Telemetry (`Hf8CueTracker`)**:
+  - Replaced raw noisy 1-frame `dv / dt` spikes with a stateful **1:1 wheel-synced cue tracker** sharing the exact same thresholds, left/right directionality, and decay envelopes as the wheel's `FfbEngine`:
+    - **True centripetal lateral G-force** (`-v_fwd * yaw_rate` from vehicle heading delta `d_yaw`) in Forza's exact coordinate convention (`+X` right / turning left, `-X` left / turning right) so seat bolsters load smoothly through every gripped corner.
+    - **60–140 ms crash impulses** & **55–80 ms directional curb/sidewalk pulses** held long enough for HF8 Pro ERM motors to spin up in exact lockstep with the steering wheel (with matching left/right `SurfaceRumble`, `WheelOnRumbleStrip`, and `NormalizedSuspensionTravel` compression).
+    - **Quiet smooth asphalt & zero standstill jitter**: low-pass filtered steady G-forces, reduced baseline smooth-road rumble (`0.025`), and gear-shift hysteresis to eliminate phantom gear-shift kicks.
+  - Updated default NLR HFS Forza Horizon 5 UDP port to **`5300`** (`127.0.0.1:5300`, confirmed on NLR HFS).
+
 ## v0.1.8-beta.1
 
 - **New: Opt-In Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry (Forza Horizon 5 "Data Out" 324-byte, 60 Hz)**:

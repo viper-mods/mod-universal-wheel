@@ -43,8 +43,10 @@ pub struct WheelState {
     pub prev_lat: f32,
     pub prev_vert: f32,
     pub prev_up: [f32; 3],
+    pub prev_fwd_vec: [f32; 3],
     pub telem_seq: u32,
     pub hf8_was_active: bool,
+    pub hf8_tracker: udp_telemetry::Hf8CueTracker,
 }
 
 impl WheelState {
@@ -63,8 +65,10 @@ impl WheelState {
             prev_lat: 0.0,
             prev_vert: 0.0,
             prev_up: [0.0, 0.0, 1.0],
+            prev_fwd_vec: [0.0, 1.0, 0.0],
             telem_seq: 0,
             hf8_was_active: false,
+            hf8_tracker: udp_telemetry::Hf8CueTracker::new(),
         }
     }
 }
@@ -327,10 +331,10 @@ impl WheelMenu {
                 .description("Stream 60 Hz Forza Horizon 5 (324B) UDP telemetry to NLR HFS / SimHub (off by default)"),
             Row::action("UDP Telemetry Status")
                 .detail(udp_telemetry::status_summary(cfg.hf8_udp_enabled, cfg.hf8_udp_ip, cfg.hf8_udp_port))
-                .description(format!("Target: {ip}:{} | In NLR HFS select Forza Horizon 5 profile on port 4123", cfg.hf8_udp_port)),
+                .description(format!("Target: {ip}:{} | In NLR HFS select Forza Horizon 5 profile on port 5300", cfg.hf8_udp_port)),
             Row::action("Target UDP Port")
                 .detail(format!("{}", cfg.hf8_udp_port))
-                .description("Enter: cycle 4123 (NLR HFS default) / 5300 / 5301 / 5555 (custom IP/port in Launcher UI)"),
+                .description("Enter: cycle 5300 (NLR HFS default) / 4123 / 5301 / 5555 (custom IP/port in Launcher UI)"),
             Row::action("Telemetry Intensity")
                 .detail(format!("{}%", cfg.hf8_udp_intensity_pct))
                 .description("Enter: cycle 25%..200% acceleration, curb & road rumble scale (100% default)"),

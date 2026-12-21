@@ -27,7 +27,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.8-beta.1";
+const MOD_VERSION: &str = "0.1.8-beta.2";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 
@@ -599,6 +599,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
             udp_telemetry::tick_test_pulse(hf8_ip, hf8_port, hf8_intensity, now as u32, dt_ms);
         } else if hf8_enabled && st.hf8_was_active {
             st.hf8_was_active = false;
+            st.hf8_tracker.reset();
             let stop_pkt = udp_telemetry::encode_fh5_packet(&udp_telemetry::ForzaTelemetryInput {
                 is_race_on: false,
                 timestamp_ms: now as u32,
@@ -661,9 +662,9 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
             if let (Ok(vel), Ok([right, fwd, up])) = (veh.velocity(), veh.basis()) {
                 // 60 Hz FFB telemetry sampling (velocity deltas, roll/pitch curb jerk & collision flag).
                 let vtype = st.active_vtype;
-                let telem = publish_vehicle_telemetry(&mut st, veh_addr, vtype, vel, [right, fwd, up], collided);
+                let (telem, d_yaw) = publish_vehicle_telemetry(&mut st, veh_addr, vtype, vel, [right, fwd, up], collided);
 
-                // Opt-in 60 Hz NLR HFS / HF8 Pro (Forza Horizon 5 324-byte) UDP telemetry broadcast.
+                // Opt-in 60 Hz 1:1 wheel-synced NLR HFS / HF8 Pro (Forza Horizon 5 324-byte) UDP telemetry.
                 if hf8_enabled {
                     st.hf8_was_active = true;
                     let pos = veh
@@ -671,7 +672,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                         .position()
                         .map(|p| [p.x, p.y, p.z])
                         .unwrap_or([0.0; 3]);
-                    let pkt = udp_telemetry::encode_fh5_packet(&udp_telemetry::ForzaTelemetryInput {
+                    let pkt = st.hf8_tracker.step_and_encode(&udp_telemetry::ForzaTelemetryInput {
                         is_race_on: true,
                         timestamp_ms: now as u32,
                         speed_ms: telem.speed_ms,
@@ -683,6 +684,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                         dv_vert: telem.dv_vert,
                         d_roll: telem.d_roll,
                         d_pitch: telem.d_pitch,
+                        d_yaw,
                         yaw: 0.0,
                         pitch: fwd.z.clamp(-1.0, 1.0),
                         roll: (-right.z).clamp(-1.0, 1.0),
@@ -735,7 +737,7 @@ fn publish_vehicle_telemetry(
     vel: viper::Vec3,
     basis: [viper::Vec3; 3],
     collided: bool,
-) -> ffb::Telemetry {
+) -> (ffb::Telemetry, f32) {
     let [right, fwd, up] = basis;
     let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
     let lat_speed = vel.x * right.x + vel.y * right.y + vel.z * right.z;
@@ -751,21 +753,26 @@ fn publish_vehicle_telemetry(
         0.0
     };
     let same_veh = st.prev_veh_addr == veh_addr && veh_addr != 0;
-    let (dv_fwd, dv_lat, dv_vert, d_roll, d_pitch) = if same_veh {
+    let (dv_fwd, dv_lat, dv_vert, d_roll, d_pitch, d_yaw) = if same_veh {
         let dux = up.x - st.prev_up[0];
         let duy = up.y - st.prev_up[1];
         let duz = up.z - st.prev_up[2];
         let d_roll = dux * right.x + duy * right.y + duz * right.z;
         let d_pitch = dux * fwd.x + duy * fwd.y + duz * fwd.z;
+        let dfx = fwd.x - st.prev_fwd_vec[0];
+        let dfy = fwd.y - st.prev_fwd_vec[1];
+        let dfz = fwd.z - st.prev_fwd_vec[2];
+        let d_yaw = dfx * right.x + dfy * right.y + dfz * right.z;
         (
             fwd_speed - st.prev_fwd,
             lat_speed - st.prev_lat,
             vert_speed - st.prev_vert,
             d_roll,
             d_pitch,
+            d_yaw,
         )
     } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
     st.prev_veh_addr = veh_addr;
     st.active_vtype = vtype;
@@ -773,6 +780,7 @@ fn publish_vehicle_telemetry(
     st.prev_lat = lat_speed;
     st.prev_vert = vert_speed;
     st.prev_up = [up.x, up.y, up.z];
+    st.prev_fwd_vec = [fwd.x, fwd.y, fwd.z];
     st.telem_seq = st.telem_seq.wrapping_add(1);
     let telem = ffb::Telemetry {
         driving: true,
@@ -791,7 +799,7 @@ fn publish_vehicle_telemetry(
         seq: st.telem_seq,
     };
     worker::set_telemetry(telem);
-    telem
+    (telem, d_yaw)
 }
 
 fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
@@ -845,7 +853,7 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                                 .ok()
                                 .map(veh_lights_native::has_collided)
                                 .unwrap_or(false);
-                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided).fwd_speed_ms;
+                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided).0.fwd_speed_ms;
                         }
                     } else {
                         fwd_speed = st.prev_fwd;

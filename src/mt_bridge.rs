@@ -25,13 +25,19 @@ use crate::mapping::{ButtonRole, DrivingOutputs};
 pub const MT_MODULE: &str = "viper-manual-transmission";
 
 /// Microswitch settling delay (ms) before reporting Neutral (`set_gear(0)`) after leaving an
-/// H-pattern gate (prevents switch chatter flicker while shifting `1 -> N -> 2`).
-pub const H_NEUTRAL_DEBOUNCE_MS: u64 = 25;
-/// Analog clutch pedal threshold matching MT's `EXT_CLUTCH_SHIFT_THRESHOLD` (for synchromesh retry).
-pub const CLUTCH_SHIFT_RETRY_THRESHOLD: f32 = 0.55;
+/// H-pattern gate (prevents 4 ms switch bounce flicker while keeping `1 -> N -> 2` snappy).
+pub const H_NEUTRAL_DEBOUNCE_MS: u64 = 16;
+/// Analog clutch pedal threshold for synchromesh retry (slightly below MT's 0.55 bite threshold so
+/// fast clutch-in + shift passes start retrying immediately as the pedal crosses 45%+).
+pub const CLUTCH_SHIFT_RETRY_THRESHOLD: f32 = 0.45;
+/// Repeat cadence (ms) for level-triggered H-shifter synchromesh retry while the shifter sits in
+/// an unengaged gear gate and the clutch pedal is held past `CLUTCH_SHIFT_RETRY_THRESHOLD`.
+/// Guarantees that if MT rejected the initial `set_gear` (e.g. brief shift cooldown or clutch was
+/// still mid-travel), the gear engages automatically without needing to pump the clutch again!
+pub const H_RETRY_INTERVAL_MS: u64 = 40;
 /// Heartbeat resend interval (ms) while clutch pedal is held (> 0.0) so MT's 500 ms safety TTL
 /// never expires while holding the pedal steady at a stoplight.
-pub const CLUTCH_HEARTBEAT_MS: u64 = 150;
+pub const CLUTCH_HEARTBEAT_MS: u64 = 80;
 /// Probe cadence (ms) when checking whether `viper-manual-transmission` is running.
 const PROBE_INTERVAL_MS: u64 = 1_500;
 
@@ -83,6 +89,7 @@ pub struct MtBridgeState {
     pub last_h_gate: Option<i8>,
     pub neutral_pending_since_ms: u64,
     pub h_gate_engaged: bool,
+    pub last_h_send_ms: u64,
     pub prev_clutch_above_shift: bool,
     pub last_sent_clutch: f32,
     pub last_clutch_send_ms: u64,
@@ -106,6 +113,7 @@ impl MtBridgeState {
             last_h_gate: None,
             neutral_pending_since_ms: 0,
             h_gate_engaged: true,
+            last_h_send_ms: 0,
             prev_clutch_above_shift: false,
             last_sent_clutch: 0.0,
             last_clutch_send_ms: 0,
@@ -185,16 +193,19 @@ impl MtBridgeState {
             self.last_h_gate = None;
             self.neutral_pending_since_ms = 0;
             self.h_gate_engaged = true;
+            self.last_h_send_ms = 0;
             self.prev_clutch_above_shift = false;
             return actions;
         }
 
-        // 1. Analog clutch pedal FIRST so any shift in this tick sees the fresh pedal position.
+        // 1. Compute analog clutch pedal first (we'll guarantee `SetClutch` is always emitted
+        //    before any shift/gear action on this tick so MT never sees a stale clutch value).
         let clutch_val = if has_clutch_bind {
             out.clutch.unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let mut clutch_emitted = false;
         if has_clutch_bind {
             let delta = (clutch_val - self.last_sent_clutch).abs();
             let returned_to_zero = clutch_val == 0.0 && self.last_sent_clutch > 0.0;
@@ -204,11 +215,13 @@ impl MtBridgeState {
                 self.last_sent_clutch = clutch_val;
                 self.last_clutch_send_ms = now_ms;
                 actions.push(MtAction::SetClutch(clutch_val));
+                clutch_emitted = true;
             }
         } else if self.last_sent_clutch > 0.0 {
             self.last_sent_clutch = 0.0;
             self.last_clutch_send_ms = now_ms;
             actions.push(MtAction::SetClutch(0.0));
+            clutch_emitted = true;
         }
 
         let clutch_above_shift = clutch_val >= CLUTCH_SHIFT_RETRY_THRESHOLD;
@@ -216,6 +229,7 @@ impl MtBridgeState {
         self.prev_clutch_above_shift = clutch_above_shift;
 
         // 2. H-pattern shifter gate state machine (only when at least one H-shifter gate is bound).
+        let mut shift_emitted = false;
         let cur_h_gate = if has_h_shifter_bind { out.active_h_gear() } else { None };
         if !self.was_driving {
             self.was_driving = true;
@@ -226,13 +240,16 @@ impl MtBridgeState {
             self.last_h_gate = cur_h_gate;
             self.neutral_pending_since_ms = 0;
             self.h_gate_engaged = cur_h_gate.is_none();
+            self.last_h_send_ms = 0;
         } else if has_h_shifter_bind {
             match (self.last_h_gate, cur_h_gate) {
                 (prev, Some(g)) if prev != Some(g) => {
                     self.neutral_pending_since_ms = 0;
                     self.last_h_gate = Some(g);
                     self.h_gate_engaged = false;
+                    self.last_h_send_ms = now_ms;
                     actions.push(MtAction::SetGear(g));
+                    shift_emitted = true;
                 }
                 (Some(_), None) => {
                     if self.neutral_pending_since_ms == 0 {
@@ -241,15 +258,25 @@ impl MtBridgeState {
                         self.neutral_pending_since_ms = 0;
                         self.last_h_gate = None;
                         self.h_gate_engaged = true;
+                        self.last_h_send_ms = now_ms;
                         actions.push(MtAction::SetGear(0));
+                        shift_emitted = true;
                     }
                 }
                 (Some(g), Some(cur)) if cur == g => {
                     self.neutral_pending_since_ms = 0;
-                    // Synchromesh retry: stick was pushed into gate slightly before clutch crossed
-                    // bite point; engage immediately the instant the clutch pedal goes down!
-                    if !self.h_gate_engaged && clutch_just_crossed_shift {
+                    // Level-triggered synchromesh retry: if MT rejected the initial `set_gear(g)`
+                    // (e.g. stick entered gate before clutch crossed bite point, or MT was in a
+                    // brief post-Neutral shift cooldown while clutch was already floored), retry
+                    // immediately when clutch crosses threshold AND every `H_RETRY_INTERVAL_MS`
+                    // while the clutch remains pressed until MT confirms the gear is engaged!
+                    let retry_due = clutch_just_crossed_shift
+                        || (clutch_above_shift
+                            && now_ms.saturating_sub(self.last_h_send_ms) >= H_RETRY_INTERVAL_MS);
+                    if !self.h_gate_engaged && retry_due {
+                        self.last_h_send_ms = now_ms;
                         actions.push(MtAction::SetGear(g));
+                        shift_emitted = true;
                     }
                 }
                 (None, None) => {
@@ -264,8 +291,18 @@ impl MtBridgeState {
         let dn = (btn_edges & (1u32 << (ButtonRole::ShiftDown as u32))) != 0;
         if up && !dn {
             actions.push(MtAction::ShiftUp);
+            shift_emitted = true;
         } else if dn && !up {
             actions.push(MtAction::ShiftDown);
+            shift_emitted = true;
+        }
+
+        // Guarantee fresh `SetClutch` precedes any shift/gear action on this tick so MT never
+        // evaluates a shift against an expired or slightly stale clutch sample.
+        if shift_emitted && has_clutch_bind && !clutch_emitted && clutch_val > 0.0 {
+            self.last_sent_clutch = clutch_val;
+            self.last_clutch_send_ms = now_ms;
+            actions.insert(0, MtAction::SetClutch(clutch_val));
         }
 
         // 4. Mode / Range / Splitter toggle buttons.
@@ -419,10 +456,10 @@ mod tests {
         let acts = st.plan_step(1000, true, true, false, &out, 1 << (ButtonRole::ShiftUp as u32));
         assert_eq!(acts, alloc::vec![MtAction::SetClutch(0.82), MtAction::ShiftUp]);
 
-        // Steady clutch sends heartbeat after 150ms, no duplicate shift without rising edge.
+        // Steady clutch sends heartbeat after 80ms, no duplicate shift without rising edge.
         let acts2 = st.plan_step(1050, true, true, false, &out, 0);
         assert!(acts2.is_empty());
-        let acts3 = st.plan_step(1160, true, true, false, &out, 0);
+        let acts3 = st.plan_step(1090, true, true, false, &out, 0);
         assert_eq!(acts3, alloc::vec![MtAction::SetClutch(0.82)]);
 
         // Exiting driving sends SetClutch(0.0) once and resets cleanly.
@@ -452,24 +489,66 @@ mod tests {
         );
         st.h_gate_engaged = true; // simulated MT ok=true
 
-        // Pull stick out of 1st toward 2nd: brief 15 ms Neutral gap does NOT flicker Neutral,
-        // direct entry into 2nd immediately emits SetGear(2)!
+        // Pull stick out of 1st toward 2nd: brief 10 ms Neutral gap does NOT flicker Neutral,
+        // direct entry into 2nd immediately refreshes SetClutch + emits SetGear(2)!
         let mid_neutral = out_with(Some(0.75), 0);
         assert!(st.plan_step(1100, true, true, true, &mid_neutral, 0).is_empty());
         let g2 = out_with(Some(0.75), 1 << (ButtonRole::Gear2 as u32));
-        assert_eq!(st.plan_step(1115, true, true, true, &g2, 0), alloc::vec![MtAction::SetGear(2)]);
+        assert_eq!(
+            st.plan_step(1110, true, true, true, &g2, 0),
+            alloc::vec![MtAction::SetClutch(0.75), MtAction::SetGear(2)]
+        );
         st.h_gate_engaged = true;
 
-        // Pull stick to Neutral and leave it there >= 25 ms -> emits SetGear(0) (plus 150ms clutch heartbeat at t=1230)!
-        assert!(st.plan_step(1200, true, true, true, &mid_neutral, 0).is_empty());
+        // Pull stick to Neutral: at t=1200 (90 ms after last clutch send) clutch heartbeat fires
+        // without flickering Neutral yet; leaving it in Neutral >= 16 ms (t=1220) emits SetGear(0)!
         assert_eq!(
-            st.plan_step(1230, true, true, true, &mid_neutral, 0),
+            st.plan_step(1200, true, true, true, &mid_neutral, 0),
+            alloc::vec![MtAction::SetClutch(0.75)]
+        );
+        assert_eq!(
+            st.plan_step(1220, true, true, true, &mid_neutral, 0),
             alloc::vec![MtAction::SetClutch(0.75), MtAction::SetGear(0)]
         );
 
-        // While H-shifter sits in Neutral, wheel paddles still work normally!
+        // While H-shifter sits in Neutral, wheel paddles still work normally (with fresh clutch)!
         let pad_up = 1u32 << (ButtonRole::ShiftUp as u32);
-        assert_eq!(st.plan_step(1260, true, true, true, &mid_neutral, pad_up), alloc::vec![MtAction::ShiftUp]);
+        assert_eq!(
+            st.plan_step(1260, true, true, true, &mid_neutral, pad_up),
+            alloc::vec![MtAction::SetClutch(0.75), MtAction::ShiftUp]
+        );
+    }
+
+    #[test]
+    fn clutch_held_during_mt_cooldown_auto_retries_until_gear_engages() {
+        let mut st = MtBridgeState::new();
+        let neutral_clutch = out_with(Some(0.95), 0);
+        // Enter car with clutch already pressed in Neutral.
+        assert_eq!(
+            st.plan_step(1000, true, true, true, &neutral_clutch, 0),
+            alloc::vec![MtAction::SetClutch(0.95)]
+        );
+
+        // Slot into 3rd while clutch is ALREADY floored (> 0.45): initial SetGear(3) fires.
+        let g3 = out_with(Some(0.95), 1 << (ButtonRole::Gear3 as u32));
+        assert_eq!(
+            st.plan_step(1020, true, true, true, &g3, 0),
+            alloc::vec![MtAction::SetClutch(0.95), MtAction::SetGear(3)]
+        );
+        // Simulate MT rejecting the first attempt due to brief shift cooldown (`h_gate_engaged` stays false).
+        assert!(!st.h_gate_engaged);
+
+        // 20 ms later: still within 40 ms retry interval -> no spam.
+        assert!(st.plan_step(1040, true, true, true, &g3, 0).is_empty());
+
+        // 40 ms after initial attempt: clutch is STILL held steady at 0.95 -> automatically retries
+        // SetGear(3) (with fresh SetClutch) without forcing the driver to pump the clutch!
+        assert_eq!(
+            st.plan_step(1060, true, true, true, &g3, 0),
+            alloc::vec![MtAction::SetClutch(0.95), MtAction::SetGear(3)]
+        );
+        st.h_gate_engaged = true; // MT confirms gear=3 ok=true
+        assert!(st.plan_step(1100, true, true, true, &g3, 0).is_empty());
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::mapping::{
     AxisRole, ButtonRole, Config, LearnKind, LearnResult, LearnSession, STEER_LOCK_OPTIONS,
 };
 use crate::mt_bridge::{self, MtBridgeState};
-use crate::{ffb, hid, save_config, worker};
+use crate::{ffb, hid, save_config, worker, NitroState, VehicleLightsState};
 
 const PAGE_MAIN: u32 = 1;
 const PAGE_AXES: u32 = 2;
@@ -32,6 +32,8 @@ pub struct WheelState {
     pub cfg: Config,
     pub learn: Option<LearnSession>,
     pub mt: MtBridgeState,
+    pub nitro: NitroState,
+    pub lights: VehicleLightsState,
     pub last_refresh_ms: u64,
     pub hooks_note: String,
     pub prev_veh_addr: usize,
@@ -47,6 +49,8 @@ impl WheelState {
             cfg,
             learn: None,
             mt: MtBridgeState::new(),
+            nitro: NitroState::new(),
+            lights: VehicleLightsState::new(),
             last_refresh_ms: 0,
             hooks_note: String::from("standby"),
             prev_veh_addr: 0,
@@ -86,7 +90,7 @@ impl WheelMenu {
             Row::submenu("Bind Axes (Move to Bind)")
                 .description("Map Steering, Throttle, Brake, Analog Clutch & Handbrake across any USB device"),
             Row::submenu("Bind Buttons (Press to Bind)")
-                .description("Map Shift Up/Down paddles, Handbrake, Horn, Camera, Headlights & MT Mode/Range/Splitter"),
+                .description("Map paddles, Handbrake, Horn, Camera, Headlights, Turn Signals, Radio, Nitro & MT"),
             Row::submenu("H-Pattern Shifter (R / 1-8)")
                 .detail(if bound_h > 0 { format!("{bound_h} bound") } else { String::from(mt_status) })
                 .description("Direct Manual Transmission bridge: bind R & 1st-8th H-shifter gates (all released = Neutral)"),
@@ -162,7 +166,7 @@ impl WheelMenu {
         );
         rows.push(
             Row::action("Clear Wheel Button Bindings")
-                .description("Unbind paddles, Handbrake, Horn, Look Behind, Camera, Headlights & MT toggles"),
+                .description("Unbind paddles, Handbrake, Horn, Camera, Headlights, Signals, Radio, Nitro & MT"),
         );
         rows
     }
@@ -238,16 +242,25 @@ impl WheelMenu {
             Row::action("Throttle Deadzone")
                 .detail(format!("{}%", cfg.throttle_deadzone_pct))
                 .description("Enter: cycle 0%..20% resting deadzone for gas pedal"),
+            Row::action("Throttle Linearity")
+                .detail(format!("{}%", cfg.throttle_linearity_pct))
+                .description("Enter: cycle 50%..250% throttle curve (100% linear, >100% softer start)"),
             Row::toggle("Brake Invert", cfg.brake_invert)
                 .description("Flip brake pedal direction (extra toggle on top of auto-detected invert)"),
             Row::action("Brake Deadzone")
                 .detail(format!("{}%", cfg.brake_deadzone_pct))
                 .description("Enter: cycle 0%..20% resting deadzone / load-cell pre-load for brake"),
+            Row::action("Brake Linearity")
+                .detail(format!("{}%", cfg.brake_linearity_pct))
+                .description("Enter: cycle 50%..250% brake curve (100% linear, >100% finer trail-braking)"),
             Row::toggle("Clutch Invert", cfg.clutch_invert)
                 .description("Flip analog clutch pedal direction (extra toggle on top of auto-detected invert)"),
             Row::action("Clutch Deadzone")
                 .detail(format!("{}%", cfg.clutch_deadzone_pct))
                 .description("Enter: cycle 0%..20% resting deadzone for analog clutch pedal"),
+            Row::action("Clutch Linearity")
+                .detail(format!("{}%", cfg.clutch_linearity_pct))
+                .description("Enter: cycle 50%..250% clutch curve (100% linear, >100% softer bite point)"),
             Row::toggle("Combined Pedals", cfg.combined_pedals)
                 .description("For older single-axis wheels where Gas (+) and Brake (-) share one axis"),
             Row::toggle("Brake-to-Reverse", cfg.brake_to_reverse)
@@ -257,6 +270,9 @@ impl WheelMenu {
             Row::action("Legacy MT Fallback")
                 .detail(cfg.mt_shift_preset.label())
                 .description("Only used for older Manual Transmission (< v0.4.22); ignored when Direct Bridge is live"),
+            Row::action("Nitro / Boost Strength")
+                .detail(format!("{}%", cfg.nitro_strength_pct))
+                .description("Enter: cycle 25%..200% smooth forward Nitro boost acceleration (100% default)"),
             Row::action("Re-Calibrate Resting Centers")
                 .description("Take feet off pedals, center wheel & press Enter to capture neutral resting values"),
         ]
@@ -275,6 +291,9 @@ impl WheelMenu {
             Row::action("Centering / Aligning")
                 .detail(format!("{}%", cfg.ffb_centering_pct))
                 .description("Enter: cycle 0%..100% speed-sensitive self-aligning torque & drift counter-steer"),
+            Row::action("FFB Center Boost")
+                .detail(format!("{}%", cfg.ffb_center_boost_pct))
+                .description("Enter: cycle 0%..200% extra recentering spring boost (0% = normal, 100% = +100%)"),
             Row::action("Road / Off-Road Rumble")
                 .detail(format!("{}%", cfg.ffb_rumble_pct))
                 .description("Enter: cycle 0%..100% road surface texture, curb & off-road suspension vibration"),
@@ -681,22 +700,50 @@ impl MenuHandler for WheelMenu {
                                     st.cfg.throttle_deadzone_pct = 0;
                                 }
                             }
-                            8 => {
+                            7 => {
+                                st.cfg.throttle_linearity_pct = if st.cfg.throttle_linearity_pct >= 250 {
+                                    50
+                                } else {
+                                    (st.cfg.throttle_linearity_pct + 10).min(250)
+                                };
+                            }
+                            9 => {
                                 st.cfg.brake_deadzone_pct = (st.cfg.brake_deadzone_pct + 2) % 22;
                                 if st.cfg.brake_deadzone_pct > 20 {
                                     st.cfg.brake_deadzone_pct = 0;
                                 }
                             }
                             10 => {
+                                st.cfg.brake_linearity_pct = if st.cfg.brake_linearity_pct >= 250 {
+                                    50
+                                } else {
+                                    (st.cfg.brake_linearity_pct + 10).min(250)
+                                };
+                            }
+                            12 => {
                                 st.cfg.clutch_deadzone_pct = (st.cfg.clutch_deadzone_pct + 2) % 22;
                                 if st.cfg.clutch_deadzone_pct > 20 {
                                     st.cfg.clutch_deadzone_pct = 0;
                                 }
                             }
-                            14 => {
+                            13 => {
+                                st.cfg.clutch_linearity_pct = if st.cfg.clutch_linearity_pct >= 250 {
+                                    50
+                                } else {
+                                    (st.cfg.clutch_linearity_pct + 10).min(250)
+                                };
+                            }
+                            17 => {
                                 st.cfg.mt_shift_preset = st.cfg.mt_shift_preset.next();
                             }
-                            15 => {
+                            18 => {
+                                st.cfg.nitro_strength_pct = if st.cfg.nitro_strength_pct >= 200 {
+                                    25
+                                } else {
+                                    (st.cfg.nitro_strength_pct + 25).min(200)
+                                };
+                            }
+                            19 => {
                                 let devs = worker::latest_devices();
                                 let n = st.cfg.recalibrate_resting_centers(&devs);
                                 for line in st.cfg.diagnostic_lines() {
@@ -721,6 +768,7 @@ impl MenuHandler for WheelMenu {
                     let cfg_copy = {
                         let mut st = self.state.borrow_mut();
                         let step10 = |v: u8| if v >= 100 { 0 } else { (v + 10).min(100) };
+                        let step20_boost = |v: u16| if v >= 200 { 0 } else { (v + 20).min(200) };
                         match r {
                             1 => {
                                 ffb::request_rescan();
@@ -735,14 +783,18 @@ impl MenuHandler for WheelMenu {
                                 should_save = true;
                             }
                             4 => {
-                                st.cfg.ffb_rumble_pct = step10(st.cfg.ffb_rumble_pct);
+                                st.cfg.ffb_center_boost_pct = step20_boost(st.cfg.ffb_center_boost_pct);
                                 should_save = true;
                             }
                             5 => {
+                                st.cfg.ffb_rumble_pct = step10(st.cfg.ffb_rumble_pct);
+                                should_save = true;
+                            }
+                            6 => {
                                 st.cfg.ffb_impact_pct = step10(st.cfg.ffb_impact_pct);
                                 should_save = true;
                             }
-                            7 => {
+                            8 => {
                                 if !st.cfg.ffb_enabled {
                                     note = Some(String::from("Enable Force Feedback first to run Test FFB Pulse."));
                                 } else {
@@ -800,16 +852,16 @@ impl MenuHandler for WheelMenu {
                         }
                         (PAGE_TUNING, 4) => st.cfg.steer_invert = on,
                         (PAGE_TUNING, 5) => st.cfg.throttle_invert = on,
-                        (PAGE_TUNING, 7) => st.cfg.brake_invert = on,
-                        (PAGE_TUNING, 9) => st.cfg.clutch_invert = on,
-                        (PAGE_TUNING, 11) => st.cfg.combined_pedals = on,
-                        (PAGE_TUNING, 12) => st.cfg.brake_to_reverse = on,
-                        (PAGE_TUNING, 13) => {
+                        (PAGE_TUNING, 8) => st.cfg.brake_invert = on,
+                        (PAGE_TUNING, 11) => st.cfg.clutch_invert = on,
+                        (PAGE_TUNING, 14) => st.cfg.combined_pedals = on,
+                        (PAGE_TUNING, 15) => st.cfg.brake_to_reverse = on,
+                        (PAGE_TUNING, 16) => {
                             st.cfg.mt_direct_bridge = on;
                             st.mt.request_reprobe();
                         }
                         (PAGE_FFB, 0) => st.cfg.ffb_enabled = on,
-                        (PAGE_FFB, 6) => st.cfg.ffb_invert = on,
+                        (PAGE_FFB, 7) => st.cfg.ffb_invert = on,
                         _ => {}
                     }
                     st.cfg.clone()

@@ -63,7 +63,7 @@ impl AxisRole {
     }
 }
 
-/// The 19 bindable wheel/shifter/button-box digital actions (7 driving + 9 H-pattern gears + 3 MT toggles).
+/// The 23 bindable wheel/shifter/button-box digital actions (11 driving + 9 H-pattern gears + 3 MT toggles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum ButtonRole {
@@ -86,12 +86,16 @@ pub enum ButtonRole {
     TransMode = 16,
     RangeToggle = 17,
     SplitterToggle = 18,
+    Nitro = 19,
+    Radio = 20,
+    SignalLeft = 21,
+    SignalRight = 22,
 }
 
 impl ButtonRole {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 23;
 
-    pub const ALL: [ButtonRole; 19] = [
+    pub const ALL: [ButtonRole; 23] = [
         ButtonRole::ShiftUp,
         ButtonRole::ShiftDown,
         ButtonRole::Handbrake,
@@ -99,6 +103,10 @@ impl ButtonRole {
         ButtonRole::LookBehind,
         ButtonRole::Camera,
         ButtonRole::Headlights,
+        ButtonRole::SignalLeft,
+        ButtonRole::SignalRight,
+        ButtonRole::Radio,
+        ButtonRole::Nitro,
         ButtonRole::GearReverse,
         ButtonRole::Gear1,
         ButtonRole::Gear2,
@@ -114,7 +122,7 @@ impl ButtonRole {
     ];
 
     /// General wheel/button-box actions shown in the `Bind Buttons` submenu.
-    pub const GENERAL: [ButtonRole; 10] = [
+    pub const GENERAL: [ButtonRole; 14] = [
         ButtonRole::ShiftUp,
         ButtonRole::ShiftDown,
         ButtonRole::Handbrake,
@@ -122,6 +130,10 @@ impl ButtonRole {
         ButtonRole::LookBehind,
         ButtonRole::Camera,
         ButtonRole::Headlights,
+        ButtonRole::SignalLeft,
+        ButtonRole::SignalRight,
+        ButtonRole::Radio,
+        ButtonRole::Nitro,
         ButtonRole::TransMode,
         ButtonRole::RangeToggle,
         ButtonRole::SplitterToggle,
@@ -184,6 +196,10 @@ impl ButtonRole {
             ButtonRole::LookBehind => "look_behind",
             ButtonRole::Camera => "camera",
             ButtonRole::Headlights => "headlights",
+            ButtonRole::SignalLeft => "signal_left",
+            ButtonRole::SignalRight => "signal_right",
+            ButtonRole::Radio => "radio",
+            ButtonRole::Nitro => "nitro",
             ButtonRole::GearReverse => "gear_r",
             ButtonRole::Gear1 => "gear_1",
             ButtonRole::Gear2 => "gear_2",
@@ -208,6 +224,10 @@ impl ButtonRole {
             ButtonRole::LookBehind => "Look Behind",
             ButtonRole::Camera => "Camera Switch",
             ButtonRole::Headlights => "Headlights",
+            ButtonRole::SignalLeft => "Left Turn Signal",
+            ButtonRole::SignalRight => "Right Turn Signal",
+            ButtonRole::Radio => "Radio (Tap/Wheel)",
+            ButtonRole::Nitro => "Nitro / Boost",
             ButtonRole::GearReverse => "Reverse (R)",
             ButtonRole::Gear1 => "1st Gear",
             ButtonRole::Gear2 => "2nd Gear",
@@ -376,10 +396,16 @@ pub struct Config {
     pub steer_linearity_tenths: u8,
     pub steer_invert: bool,
     pub throttle_deadzone_pct: u8,
+    /// Throttle pedal power-curve linearity in percent (`50..=250`, default `100` = linear).
+    pub throttle_linearity_pct: u16,
     pub throttle_invert: bool,
     pub brake_deadzone_pct: u8,
+    /// Brake pedal power-curve linearity in percent (`50..=250`, default `100` = linear).
+    pub brake_linearity_pct: u16,
     pub brake_invert: bool,
     pub clutch_deadzone_pct: u8,
+    /// Clutch pedal power-curve linearity in percent (`50..=250`, default `100` = linear).
+    pub clutch_linearity_pct: u16,
     pub clutch_invert: bool,
     pub handbrake_deadzone_pct: u8,
     pub handbrake_invert: bool,
@@ -397,12 +423,17 @@ pub struct Config {
     pub ffb_strength_pct: u8,
     /// Speed-sensitive self-aligning centering & drift counter-steer (`0..=100%`, default `80`).
     pub ffb_centering_pct: u8,
+    /// Extra recentering spring boost (`0..=200%`, default `0` = normal; `100` = +100% boost).
+    /// Strengthens near-center and low-speed self-aligning return torque with matched DD damping.
+    pub ffb_center_boost_pct: u16,
     /// Road-surface, curb & off-road suspension rumble (`0..=100%`, default `60`).
     pub ffb_rumble_pct: u8,
     /// Collision & hard-landing delta-V impact jolts (`0..=100%`, default `80`).
     pub ffb_impact_pct: u8,
     /// Invert FFB torque direction if a wheelbase reverses X-axis force polarity.
     pub ffb_invert: bool,
+    /// v0.1.5-beta.2: Nitro / Boost forward acceleration strength (`25..=200%`, default `100`).
+    pub nitro_strength_pct: u8,
 }
 
 impl Default for Config {
@@ -417,10 +448,13 @@ impl Default for Config {
             steer_linearity_tenths: 13,
             steer_invert: false,
             throttle_deadzone_pct: 3,
+            throttle_linearity_pct: 100,
             throttle_invert: false,
             brake_deadzone_pct: 3,
+            brake_linearity_pct: 100,
             brake_invert: false,
             clutch_deadzone_pct: 5,
+            clutch_linearity_pct: 100,
             clutch_invert: false,
             handbrake_deadzone_pct: 5,
             handbrake_invert: false,
@@ -431,9 +465,11 @@ impl Default for Config {
             ffb_enabled: true,
             ffb_strength_pct: 70,
             ffb_centering_pct: 80,
+            ffb_center_boost_pct: 0,
             ffb_rumble_pct: 60,
             ffb_impact_pct: 80,
             ffb_invert: false,
+            nitro_strength_pct: 100,
         }
     }
 }
@@ -491,10 +527,13 @@ impl Config {
         kv.push((String::from("wheel.steer_lin"), format!("{}", self.steer_linearity_tenths)));
         kv.push((String::from("wheel.steer_inv"), b(self.steer_invert)));
         kv.push((String::from("wheel.thr_dz"), format!("{}", self.throttle_deadzone_pct)));
+        kv.push((String::from("wheel.thr_lin"), format!("{}", self.throttle_linearity_pct)));
         kv.push((String::from("wheel.thr_inv"), b(self.throttle_invert)));
         kv.push((String::from("wheel.brk_dz"), format!("{}", self.brake_deadzone_pct)));
+        kv.push((String::from("wheel.brk_lin"), format!("{}", self.brake_linearity_pct)));
         kv.push((String::from("wheel.brk_inv"), b(self.brake_invert)));
         kv.push((String::from("wheel.clu_dz"), format!("{}", self.clutch_deadzone_pct)));
+        kv.push((String::from("wheel.clu_lin"), format!("{}", self.clutch_linearity_pct)));
         kv.push((String::from("wheel.clu_inv"), b(self.clutch_invert)));
         kv.push((String::from("wheel.hb_dz"), format!("{}", self.handbrake_deadzone_pct)));
         kv.push((String::from("wheel.hb_inv"), b(self.handbrake_invert)));
@@ -505,9 +544,11 @@ impl Config {
         kv.push((String::from("wheel.ffb_enabled"), b(self.ffb_enabled)));
         kv.push((String::from("wheel.ffb_strength"), format!("{}", self.ffb_strength_pct)));
         kv.push((String::from("wheel.ffb_centering"), format!("{}", self.ffb_centering_pct)));
+        kv.push((String::from("wheel.ffb_center_boost"), format!("{}", self.ffb_center_boost_pct)));
         kv.push((String::from("wheel.ffb_rumble"), format!("{}", self.ffb_rumble_pct)));
         kv.push((String::from("wheel.ffb_impact"), format!("{}", self.ffb_impact_pct)));
         kv.push((String::from("wheel.ffb_invert"), b(self.ffb_invert)));
+        kv.push((String::from("wheel.nitro_strength"), format!("{}", self.nitro_strength_pct)));
         for role in AxisRole::ALL {
             let val = self.axes[role as usize]
                 .as_ref()
@@ -560,17 +601,26 @@ impl Config {
         if let Some(v) = get("wheel.thr_dz").or_else(|| get("throttle_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.throttle_deadzone_pct = v.clamp(0, 20);
         }
+        if let Some(v) = get("wheel.thr_lin").or_else(|| get("throttle_linearity_pct")).and_then(|s| s.trim().parse::<u16>().ok()) {
+            self.throttle_linearity_pct = v.clamp(50, 250);
+        }
         if let Some(v) = get("wheel.thr_inv").or_else(|| get("throttle_invert")).and_then(parse_bool) {
             self.throttle_invert = v;
         }
         if let Some(v) = get("wheel.brk_dz").or_else(|| get("brake_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.brake_deadzone_pct = v.clamp(0, 20);
         }
+        if let Some(v) = get("wheel.brk_lin").or_else(|| get("brake_linearity_pct")).and_then(|s| s.trim().parse::<u16>().ok()) {
+            self.brake_linearity_pct = v.clamp(50, 250);
+        }
         if let Some(v) = get("wheel.brk_inv").or_else(|| get("brake_invert")).and_then(parse_bool) {
             self.brake_invert = v;
         }
         if let Some(v) = get("wheel.clu_dz").or_else(|| get("clutch_deadzone_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.clutch_deadzone_pct = v.clamp(0, 20);
+        }
+        if let Some(v) = get("wheel.clu_lin").or_else(|| get("clutch_linearity_pct")).and_then(|s| s.trim().parse::<u16>().ok()) {
+            self.clutch_linearity_pct = v.clamp(50, 250);
         }
         if let Some(v) = get("wheel.clu_inv").or_else(|| get("clutch_invert")).and_then(parse_bool) {
             self.clutch_invert = v;
@@ -602,6 +652,13 @@ impl Config {
         if let Some(v) = get("wheel.ffb_centering").or_else(|| get("ffb_centering_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.ffb_centering_pct = v.min(100);
         }
+        if let Some(v) = get("wheel.ffb_center_boost")
+            .or_else(|| get("ffb_center_boost_pct"))
+            .or_else(|| get("ffb_center_boost"))
+            .and_then(|s| s.trim().parse::<u16>().ok())
+        {
+            self.ffb_center_boost_pct = v.min(200);
+        }
         if let Some(v) = get("wheel.ffb_rumble").or_else(|| get("ffb_rumble_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.ffb_rumble_pct = v.min(100);
         }
@@ -610,6 +667,13 @@ impl Config {
         }
         if let Some(v) = get("wheel.ffb_invert").or_else(|| get("ffb_invert")).and_then(parse_bool) {
             self.ffb_invert = v;
+        }
+        if let Some(v) = get("wheel.nitro_strength")
+            .or_else(|| get("nitro_strength_pct"))
+            .or_else(|| get("nitro_strength"))
+            .and_then(|s| s.trim().parse::<u8>().ok())
+        {
+            self.nitro_strength_pct = v.clamp(25, 200);
         }
         for role in AxisRole::ALL {
             let k1 = format!("wheel.axis.{}", role.key());
@@ -655,7 +719,20 @@ impl Config {
         toml_pairs: &[(String, String)],
     ) -> (Self, Vec<(String, String)>) {
         let mut cfg = Self::default();
-        let has_store = store_pairs
+        // Normalize store keys so both full `"wheel.<k>"` keys (from `to_kv()` / backup)
+        // and prefix-stripped `"<k>"` keys (from `viper::Store::with_prefix("wheel.")`) work identically.
+        let norm_store: Vec<(String, String)> = store_pairs
+            .iter()
+            .map(|(k, v)| {
+                let full = if k.starts_with("wheel.") {
+                    k.clone()
+                } else {
+                    format!("wheel.{k}")
+                };
+                (full, v.clone())
+            })
+            .collect();
+        let has_store = norm_store
             .iter()
             .any(|(k, _)| k.starts_with("wheel.") && !k.starts_with("wheel.toml."));
 
@@ -673,13 +750,13 @@ impl Config {
         }
 
         // 1. Restore saved in-game store (axes, buttons, H-shifter, FFB, tuning, enabled).
-        cfg.apply_kv(|k| store_pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+        cfg.apply_kv(|k| norm_store.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
 
         // 2. Apply ONLY Launcher TOML keys that explicitly changed since the last launch snapshot.
         let mut changed_toml: Vec<(&str, &str)> = Vec::new();
         for (k, v) in toml_pairs {
             let snap_key = format!("wheel.toml.{k}");
-            let prev = store_pairs.iter().find(|(pk, _)| *pk == snap_key).map(|(_, pv)| pv.as_str());
+            let prev = norm_store.iter().find(|(pk, _)| *pk == snap_key).map(|(_, pv)| pv.as_str());
             match prev {
                 Some(old_v) if old_v != v.as_str() => {
                     changed_toml.push((k.as_str(), v.as_str()));
@@ -753,7 +830,7 @@ impl Config {
     pub fn diagnostic_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(format!(
-            "  cfg: enabled={} lock={}deg sens={}% dz(s={},t={},b={},c={}) lin={}.{} inv(s={},t={},b={},c={}) combined={} brake_rev={} mt_bridge={} mt_fallback={}",
+            "  cfg: enabled={} lock={}deg sens={}% dz(s={},t={},b={},c={}) lin(s={}.{},t={}%,b={}%,c={}%) inv(s={},t={},b={},c={}) combined={} brake_rev={} mt_bridge={} mt_fallback={}",
             self.enabled,
             self.steer_lock_deg,
             self.steer_sens_pct,
@@ -763,6 +840,9 @@ impl Config {
             self.clutch_deadzone_pct,
             self.steer_linearity_tenths / 10,
             self.steer_linearity_tenths % 10,
+            self.throttle_linearity_pct,
+            self.brake_linearity_pct,
+            self.clutch_linearity_pct,
             self.steer_invert,
             self.throttle_invert,
             self.brake_invert,
@@ -773,13 +853,15 @@ impl Config {
             self.mt_shift_preset.label(),
         ));
         lines.push(format!(
-            "  ffb: enabled={} str={}% ctr={}% rmb={}% imp={}% inv={}",
+            "  ffb: enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% inv={} | nitro={}%",
             self.ffb_enabled,
             self.ffb_strength_pct,
             self.ffb_centering_pct,
+            self.ffb_center_boost_pct,
             self.ffb_rumble_pct,
             self.ffb_impact_pct,
             self.ffb_invert,
+            self.nitro_strength_pct,
         ));
         for role in AxisRole::ALL {
             if let Some(b) = &self.axes[role as usize] {
@@ -876,6 +958,56 @@ pub fn curve_pow(x: f32, exp: f32) -> f32 {
         let t = (e - 2.0) * 2.0;
         x2 + (x25 - x2) * t
     }
+}
+
+/// Pure `no_std` exact power curve `x^gamma` for normalized pedal inputs `x in [0.0, 1.0]`
+/// and `gamma in [0.5, 2.5]` (`50%..=250%`).
+///
+/// Guarantees exact endpoints (`0.0 -> 0.0`, `1.0 -> 1.0`), exact identity at `gamma == 1.0`,
+/// strict monotonicity, and `< 1e-6` accuracy against IEEE `f32::powf` with zero CRT/libm imports.
+pub fn pedal_curve_pow(x: f32, gamma: f32) -> f32 {
+    if !x.is_finite() || x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let g = if gamma.is_finite() { gamma.clamp(0.5, 2.5) } else { 1.0 };
+    if (g - 1.0).abs() < 1e-4 {
+        return x;
+    }
+    // Compute ln(x) in f64 via IEEE-754 mantissa/exponent split: x = m * 2^e, m in [1, 2).
+    let bits = (x as f64).to_bits();
+    let e = ((bits >> 52) as i32) - 1023;
+    let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
+    // u = (m - 1) / (m + 1) in [0, 1/3); ln(m) = 2 * u * sum_{k=0..5} u^(2k) / (2k + 1).
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let ln_m = 2.0 * u * (1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 / 11.0)))));
+    let y = (g as f64) * (ln_m + (e as f64) * core::f64::consts::LN_2);
+    // Compute exp(y) for y <= 0 via range reduction y = k * ln(2) + r, |r| <= ln(2)/2.
+    let k = (y * core::f64::consts::LOG2_E - 0.5) as i32;
+    if k < -1022 {
+        return 0.0;
+    }
+    let r = y - (k as f64) * core::f64::consts::LN_2;
+    let exp_r = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * (1.0 / 6.0
+                    + r * (1.0 / 24.0
+                        + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r / 5040.0))))));
+    let scale = f64::from_bits(((k + 1023) as u64) << 52);
+    (exp_r * scale).clamp(0.0, 1.0) as f32
+}
+
+/// Applies a pedal linearity percentage (`50..=250%`, default `100%`) using `x.powf(pct / 100.0)`.
+pub fn apply_pedal_linearity(x: f32, linearity_pct: u16) -> f32 {
+    let pct = linearity_pct.clamp(50, 250);
+    if pct == 100 {
+        return if !x.is_finite() { 0.0 } else { x.clamp(0.0, 1.0) };
+    }
+    pedal_curve_pow(x, pct as f32 / 100.0)
 }
 
 /// Maps raw steering axis to `-1.0..=1.0` with resting center, deadzone, linearity, lock gain & invert.
@@ -1010,26 +1142,29 @@ pub fn compute(cfg: &Config, devs: &[InputDevice]) -> DrivingOutputs {
                     cfg.brake_deadzone_pct,
                     cfg.throttle_invert,
                 );
-                out.throttle = Some(thr);
-                out.brake = Some(brk);
+                out.throttle = Some(apply_pedal_linearity(thr, cfg.throttle_linearity_pct));
+                out.brake = Some(apply_pedal_linearity(brk, cfg.brake_linearity_pct));
             }
         }
     } else {
         if let Some(bind) = &cfg.axes[AxisRole::Throttle as usize] {
             if let Some((raw, lo, hi)) = sample_of(bind) {
-                out.throttle = Some(map_pedal(raw, bind, lo, hi, cfg.throttle_deadzone_pct, cfg.throttle_invert));
+                let thr = map_pedal(raw, bind, lo, hi, cfg.throttle_deadzone_pct, cfg.throttle_invert);
+                out.throttle = Some(apply_pedal_linearity(thr, cfg.throttle_linearity_pct));
             }
         }
         if let Some(bind) = &cfg.axes[AxisRole::Brake as usize] {
             if let Some((raw, lo, hi)) = sample_of(bind) {
-                out.brake = Some(map_pedal(raw, bind, lo, hi, cfg.brake_deadzone_pct, cfg.brake_invert));
+                let brk = map_pedal(raw, bind, lo, hi, cfg.brake_deadzone_pct, cfg.brake_invert);
+                out.brake = Some(apply_pedal_linearity(brk, cfg.brake_linearity_pct));
             }
         }
     }
 
     if let Some(bind) = &cfg.axes[AxisRole::Clutch as usize] {
         if let Some((raw, lo, hi)) = sample_of(bind) {
-            out.clutch = Some(map_pedal(raw, bind, lo, hi, cfg.clutch_deadzone_pct, cfg.clutch_invert));
+            let clu = map_pedal(raw, bind, lo, hi, cfg.clutch_deadzone_pct, cfg.clutch_invert);
+            out.clutch = Some(apply_pedal_linearity(clu, cfg.clutch_linearity_pct));
         }
     }
 
@@ -1588,6 +1723,7 @@ mod tests {
         assert!(cfg.ffb_enabled);
         assert_eq!(cfg.ffb_strength_pct, 70);
         assert_eq!(cfg.ffb_centering_pct, 80);
+        assert_eq!(cfg.ffb_center_boost_pct, 0);
         assert_eq!(cfg.ffb_rumble_pct, 60);
         assert_eq!(cfg.ffb_impact_pct, 80);
         assert!(!cfg.ffb_invert);
@@ -1595,6 +1731,7 @@ mod tests {
         cfg.ffb_enabled = false;
         cfg.ffb_strength_pct = 55;
         cfg.ffb_centering_pct = 90;
+        cfg.ffb_center_boost_pct = 120;
         cfg.ffb_rumble_pct = 35;
         cfg.ffb_impact_pct = 100;
         cfg.ffb_invert = true;
@@ -1604,11 +1741,12 @@ mod tests {
         reloaded.apply_kv(|k| kv.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
         assert_eq!(reloaded, cfg);
 
-        // Launcher TOML keys also apply and clamp cleanly above 100.
+        // Launcher TOML keys also apply and clamp cleanly above max (100 / 200).
         let toml = [
             ("ffb_enabled", "true"),
             ("ffb_strength_pct", "150"),
             ("ffb_centering_pct", "40"),
+            ("ffb_center_boost_pct", "350"),
             ("ffb_rumble_pct", "20"),
             ("ffb_impact_pct", "250"),
             ("ffb_invert", "false"),
@@ -1617,6 +1755,7 @@ mod tests {
         assert!(reloaded.ffb_enabled);
         assert_eq!(reloaded.ffb_strength_pct, 100);
         assert_eq!(reloaded.ffb_centering_pct, 40);
+        assert_eq!(reloaded.ffb_center_boost_pct, 200);
         assert_eq!(reloaded.ffb_rumble_pct, 20);
         assert_eq!(reloaded.ffb_impact_pct, 100);
         assert!(!reloaded.ffb_invert);
@@ -1743,5 +1882,148 @@ mod tests {
         let (cfg3, _) = Config::load_merged(&store2, &launcher_toml3);
         assert_eq!(cfg3.buttons[ButtonRole::Gear6 as usize], None);
         assert_eq!(cfg3.buttons[ButtonRole::Gear1 as usize], Some(ButtonBind { dev: moza, button: 114 }));
+    }
+
+    #[test]
+    fn load_merged_handles_prefix_stripped_store_with_prefix_output() {
+        // Regression test for v0.1.4 root cause: `viper::Store::with_prefix("wheel.")` strips
+        // `"wheel."` from every key! Passing stripped keys MUST still restore every axis, button,
+        // H-shifter gear, FFB center boost, and snapshot cleanly.
+        let moza = DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 };
+        let mut saved = Config::default();
+        saved.enabled = true;
+        saved.steer_lock_deg = 540;
+        saved.ffb_center_boost_pct = 140;
+        saved.axes[AxisRole::Steering as usize] = Some(AxisBind {
+            dev: moza, page: 0x01, usage: 0x30, rest: 32768, cal_min: 0, cal_max: 65535, auto_invert: false,
+        });
+        saved.buttons[ButtonRole::ShiftUp as usize] = Some(ButtonBind { dev: moza, button: 14 });
+        saved.buttons[ButtonRole::Gear1 as usize] = Some(ButtonBind { dev: moza, button: 114 });
+
+        let stripped_store: Vec<(String, String)> = saved
+            .to_kv()
+            .into_iter()
+            .map(|(k, v)| (String::from(k.strip_prefix("wheel.").unwrap_or(&k)), v))
+            .collect();
+
+        let toml = alloc::vec![
+            (String::from("enabled"), String::from("false")),
+            (String::from("steer_lock_deg"), String::from("360")),
+        ];
+
+        let (cfg, snaps) = Config::load_merged(&stripped_store, &toml);
+        assert!(cfg.enabled);
+        assert_eq!(cfg.steer_lock_deg, 540);
+        assert_eq!(cfg.ffb_center_boost_pct, 140);
+        assert_eq!(cfg.axes[AxisRole::Steering as usize], saved.axes[AxisRole::Steering as usize]);
+        assert_eq!(cfg.buttons[ButtonRole::ShiftUp as usize], Some(ButtonBind { dev: moza, button: 14 }));
+        assert_eq!(cfg.buttons[ButtonRole::Gear1 as usize], Some(ButtonBind { dev: moza, button: 114 }));
+        assert!(snaps.iter().any(|(k, v)| k == "wheel.toml.steer_lock_deg" && v == "360"));
+    }
+
+    #[test]
+    fn pedal_linearity_endpoints_identity_and_monotonicity() {
+        for pct in [50u16, 75, 100, 125, 150, 200, 250] {
+            // Exact endpoints for every curve.
+            assert_eq!(apply_pedal_linearity(0.0, pct), 0.0);
+            assert_eq!(apply_pedal_linearity(-0.25, pct), 0.0);
+            assert_eq!(apply_pedal_linearity(f32::NAN, pct), 0.0);
+            assert_eq!(apply_pedal_linearity(1.0, pct), 1.0);
+            assert_eq!(apply_pedal_linearity(1.5, pct), 1.0);
+
+            // Strict monotonicity across (0, 1) and accuracy vs exact x.powf(gamma).
+            let gamma = pct as f32 / 100.0;
+            let mut prev = 0.0f32;
+            for step in 1..=100 {
+                let x = step as f32 / 100.0;
+                let y = apply_pedal_linearity(x, pct);
+                assert!(y > prev, "not strictly monotonic at pct={pct} x={x}: {y} <= {prev}");
+                assert!(y <= 1.0);
+                let expected = x.powf(gamma);
+                assert!(
+                    (y - expected).abs() < 1e-5,
+                    "curve mismatch at pct={pct} x={x}: got {y}, expected {expected}"
+                );
+                prev = y;
+            }
+        }
+
+        // Exact identity at 100%.
+        for step in 0..=50 {
+            let x = step as f32 / 50.0;
+            assert_eq!(apply_pedal_linearity(x, 100), x);
+        }
+
+        // Clamping outside [50, 250].
+        assert_eq!(apply_pedal_linearity(0.25, 10), apply_pedal_linearity(0.25, 50));
+        assert_eq!(apply_pedal_linearity(0.25, 400), apply_pedal_linearity(0.25, 250));
+        // Gamma < 1 boosts mid-travel; gamma > 1 softens mid-travel.
+        assert!(apply_pedal_linearity(0.5, 50) > 0.5);
+        assert!(apply_pedal_linearity(0.5, 200) < 0.5);
+    }
+
+    #[test]
+    fn pedal_linearity_persists_and_shapes_compute_outputs() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.throttle_linearity_pct, 100);
+        assert_eq!(cfg.brake_linearity_pct, 100);
+        assert_eq!(cfg.clutch_linearity_pct, 100);
+
+        cfg.throttle_linearity_pct = 150;
+        cfg.brake_linearity_pct = 200;
+        cfg.clutch_linearity_pct = 75;
+        cfg.throttle_deadzone_pct = 0;
+        cfg.brake_deadzone_pct = 0;
+        cfg.clutch_deadzone_pct = 0;
+
+        let kv = cfg.to_kv();
+        let mut restored = Config::default();
+        restored.apply_kv(|k| kv.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+        assert_eq!(restored.throttle_linearity_pct, 150);
+        assert_eq!(restored.brake_linearity_pct, 200);
+        assert_eq!(restored.clutch_linearity_pct, 75);
+
+        // Also verify TOML key parsing & clamping.
+        let toml = alloc::vec![
+            (String::from("throttle_linearity_pct"), String::from("30")),
+            (String::from("brake_linearity_pct"), String::from("300")),
+            (String::from("clutch_linearity_pct"), String::from("120")),
+        ];
+        let (from_toml, _) = Config::load_merged(&[], &toml);
+        assert_eq!(from_toml.throttle_linearity_pct, 50);
+        assert_eq!(from_toml.brake_linearity_pct, 250);
+        assert_eq!(from_toml.clutch_linearity_pct, 120);
+
+        // Verify compute() applies each pedal's own linearity curve after normalization.
+        let fanatec = DeviceKey { vid: 0x0EB7, pid: 0x183B, occ: 0 };
+        cfg.axes[AxisRole::Throttle as usize] = Some(AxisBind {
+            dev: fanatec, page: 0x01, usage: 0x30, rest: 0, cal_min: 0, cal_max: 1000, auto_invert: false,
+        });
+        cfg.axes[AxisRole::Brake as usize] = Some(AxisBind {
+            dev: fanatec, page: 0x01, usage: 0x31, rest: 0, cal_min: 0, cal_max: 1000, auto_invert: false,
+        });
+        cfg.axes[AxisRole::Clutch as usize] = Some(AxisBind {
+            dev: fanatec, page: 0x01, usage: 0x32, rest: 0, cal_min: 0, cal_max: 1000, auto_invert: false,
+        });
+        let devs = alloc::vec![InputDevice {
+            key: fanatec,
+            name: String::from("ClubSportPedal"),
+            backend: Backend::Hid,
+            tag: String::from("vid_0eb7&pid_183b"),
+            axes: alloc::vec![
+                AxisSample { page: 0x01, usage: 0x30, name: String::from("X"), raw: 500, min: 0, max: 1000, seen: true, travel: Some((0, 1000)) },
+                AxisSample { page: 0x01, usage: 0x31, name: String::from("Y"), raw: 500, min: 0, max: 1000, seen: true, travel: Some((0, 1000)) },
+                AxisSample { page: 0x01, usage: 0x32, name: String::from("Z"), raw: 500, min: 0, max: 1000, seen: true, travel: Some((0, 1000)) },
+            ],
+            button_count: 0,
+            pressed: Vec::new(),
+            live: true,
+            reports: 100,
+            note: String::new(),
+        }];
+        let out = compute(&cfg, &devs);
+        assert!((out.throttle.unwrap() - 0.5f32.powf(1.5)).abs() < 1e-4);
+        assert!((out.brake.unwrap() - 0.5f32.powf(2.0)).abs() < 1e-4);
+        assert!((out.clutch.unwrap() - 0.5f32.powf(0.75)).abs() < 1e-4);
     }
 }

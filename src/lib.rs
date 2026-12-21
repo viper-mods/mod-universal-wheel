@@ -26,7 +26,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.4";
+const MOD_VERSION: &str = "0.1.6";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 
@@ -35,41 +35,420 @@ static WAS_DRIVING: AtomicBool = AtomicBool::new(false);
 static DRIVE_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_DRIVE_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Pure per-vehicle headlight & turn-signal stalk state machine driven by rising wheel button edges.
+///
+/// Uses GTA VI 1.0.2.1's native vehicle light commands directly (`VEHICLE::SET_VEHICLE_LIGHTS`,
+/// `VEHICLE::SET_VEHICLE_FULLBEAM`, `VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS`) — zero D-Pad or
+/// `CPadDevice` button bits, so headlights NEVER accidentally trigger turn signals or collide with
+/// any other mod!
+#[derive(Clone, Copy, Debug)]
+pub struct VehicleLightsState {
+    pub veh_addr: usize,
+    /// `0` = Off, `1` = Low Beams, `2` = High Beams.
+    pub headlight_stage: u8,
+    pub signal_left: bool,
+    pub signal_right: bool,
+    pub log_count: u8,
+}
+
+impl VehicleLightsState {
+    pub const fn new() -> Self {
+        Self {
+            veh_addr: 0,
+            headlight_stage: 0,
+            signal_left: false,
+            signal_right: false,
+            log_count: 0,
+        }
+    }
+
+    pub fn sync_vehicle(&mut self, addr: usize) {
+        if self.veh_addr != addr {
+            self.veh_addr = addr;
+            self.headlight_stage = 0;
+            self.signal_left = false;
+            self.signal_right = false;
+        }
+    }
+
+    pub fn reset_driving(&mut self) {
+        self.veh_addr = 0;
+        self.headlight_stage = 0;
+        self.signal_left = false;
+        self.signal_right = false;
+    }
+
+    /// Cycles `Off (0) -> Low Beams (1) -> High Beams (2) -> Off (0)`.
+    /// Returns `(lights_mode, fullbeam)` where `lights_mode` is `1` (OFF) or `2` (ON) for 1.0.2.1.
+    pub fn on_headlight_press(&mut self) -> (i32, bool) {
+        self.headlight_stage = (self.headlight_stage + 1) % 3;
+        match self.headlight_stage {
+            1 => (2, false),
+            2 => (2, true),
+            _ => (1, false),
+        }
+    }
+
+    /// Toggles Left Turn Signal (turning Left ON automatically cancels Right).
+    /// Returns `(left_on, right_on)`.
+    pub fn on_signal_left_press(&mut self) -> (bool, bool) {
+        self.signal_left = !self.signal_left;
+        if self.signal_left {
+            self.signal_right = false;
+        }
+        (self.signal_left, self.signal_right)
+    }
+
+    /// Toggles Right Turn Signal (turning Right ON automatically cancels Left).
+    /// Returns `(left_on, right_on)`.
+    pub fn on_signal_right_press(&mut self) -> (bool, bool) {
+        self.signal_right = !self.signal_right;
+        if self.signal_right {
+            self.signal_left = false;
+        }
+        (self.signal_left, self.signal_right)
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod veh_lights_native {
+    use viper_rt::command::{self, Args, Handle};
+
+    // Binary-verified GTA VI 1.0.2.1 RVAs (`profiles/natives.1.0.2.1.json`).
+    const RVA_SET_VEHICLE_LIGHTS: usize = 0x04A9_3C10;           // (handle, i32 mode: 1=OFF, 2=ON)
+    const RVA_SET_VEHICLE_FULLBEAM: usize = 0x04A9_3480;         // (handle, bool on)
+    const RVA_SET_VEHICLE_INDICATOR_LIGHTS: usize = 0x04A9_38A0; // (handle, i32 side: 1=Left, 0=Right, bool on)
+
+    pub fn apply_headlights(h: Handle, lights_mode: i32, fullbeam: bool) {
+        let base = viper::hooks::game_base();
+        if base == 0 || h.is_none() {
+            return;
+        }
+        let mut a1 = Args::new();
+        a1.handle(h).i32(lights_mode);
+        let mut a2 = Args::new();
+        a2.handle(h).bool(fullbeam);
+        unsafe {
+            let _ = command::invoke(base + RVA_SET_VEHICLE_LIGHTS, &a1, 0);
+            let _ = command::invoke(base + RVA_SET_VEHICLE_FULLBEAM, &a2, 0);
+        }
+    }
+
+    pub fn apply_indicators(h: Handle, left_on: bool, right_on: bool) {
+        let base = viper::hooks::game_base();
+        if base == 0 || h.is_none() {
+            return;
+        }
+        // GTA V / RAGE convention: 1 = Left turn signal, 0 = Right turn signal.
+        let mut a_left = Args::new();
+        a_left.handle(h).i32(1).bool(left_on);
+        let mut a_right = Args::new();
+        a_right.handle(h).i32(0).bool(right_on);
+        unsafe {
+            let _ = command::invoke(base + RVA_SET_VEHICLE_INDICATOR_LIGHTS, &a_left, 0);
+            let _ = command::invoke(base + RVA_SET_VEHICLE_INDICATOR_LIGHTS, &a_right, 0);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+mod veh_lights_native {
+    use viper_rt::command::Handle;
+    pub fn apply_headlights(_h: Handle, _lights_mode: i32, _fullbeam: bool) {}
+    pub fn apply_indicators(_h: Handle, _left_on: bool, _right_on: bool) {}
+}
+
+/// Race-safe 60 Hz progressive Nitro / Boost tank & acceleration state machine.
+///
+/// Instead of an abrupt single-frame speed teleport, holding the bound Nitro wheel button
+/// integrates smooth forward delta-V (~1.4G at 100% strength) along the vehicle's forward vector
+/// with a progressive top-speed taper (`62 -> 82 m/s`, ~295 km/h cap), preserving lateral grip
+/// through corners and suppressing upward launch on hills.
+#[derive(Clone, Copy, Debug)]
+pub struct NitroState {
+    /// Tank charge in `0.0..=1.0` (1.0 = full 3.5 s continuous boost).
+    pub charge: f32,
+    /// When depleted to `0.0`, waits until `charge >= 0.15` before re-engaging.
+    pub locked_out: bool,
+    /// Brief delay (seconds) after releasing Nitro before auto-recharge begins.
+    pub cooldown_s: f32,
+    /// True while actively injecting forward boost this tick.
+    pub active: bool,
+    /// Timestamp of previous 60 Hz step (ms) for accurate `dt`.
+    pub last_ms: u64,
+    /// Diagnostic log cap per session.
+    pub log_count: u32,
+}
+
+impl NitroState {
+    pub const fn new() -> Self {
+        Self {
+            charge: 1.0,
+            locked_out: false,
+            cooldown_s: 0.0,
+            active: false,
+            last_ms: 0,
+            log_count: 0,
+        }
+    }
+
+    pub fn reset_driving(&mut self) {
+        self.active = false;
+        self.last_ms = 0;
+        self.cooldown_s = 0.0;
+    }
+
+    /// Advances the Nitro tank by `dt_s` and returns the forward delta-V (`m/s`) to add this tick.
+    pub fn step(
+        &mut self,
+        pressed: bool,
+        driving_grounded: bool,
+        fwd_speed_ms: f32,
+        strength_pct: u8,
+        dt_s: f32,
+    ) -> f32 {
+        const DRAIN_PER_SEC: f32 = 1.0 / 3.5;    // 3.5 s full burn
+        const RECHARGE_PER_SEC: f32 = 1.0 / 6.0; // 6.0 s full recharge
+        const RECHARGE_DELAY_S: f32 = 0.65;
+        const REARM_CHARGE: f32 = 0.15;
+        const BASE_ACCEL_MPS2: f32 = 14.0;       // ~1.4G smooth race surge at 100%
+        const SOFT_CAP_MPS: f32 = 62.0;          // ~223 km/h taper start
+        const MAX_SPEED_MPS: f32 = 82.0;         // ~295 km/h safe ceiling
+
+        let dt = if dt_s.is_finite() { dt_s.clamp(0.004, 0.1) } else { 0.016 };
+        let fwd = if fwd_speed_ms.is_finite() { fwd_speed_ms } else { 0.0 };
+
+        let can_fire = pressed
+            && driving_grounded
+            && fwd >= -0.5
+            && !self.locked_out
+            && self.charge > 0.001;
+
+        if can_fire {
+            self.charge = (self.charge - DRAIN_PER_SEC * dt).max(0.0);
+            if self.charge <= 0.001 {
+                self.charge = 0.0;
+                self.locked_out = true;
+            }
+            self.cooldown_s = RECHARGE_DELAY_S;
+            self.active = true;
+
+            let taper = if fwd <= SOFT_CAP_MPS {
+                1.0
+            } else if fwd >= MAX_SPEED_MPS {
+                0.0
+            } else {
+                (MAX_SPEED_MPS - fwd) / (MAX_SPEED_MPS - SOFT_CAP_MPS)
+            };
+            let gain = (strength_pct as f32 / 100.0).clamp(0.25, 2.0);
+            BASE_ACCEL_MPS2 * gain * taper * dt
+        } else {
+            self.active = false;
+            if pressed {
+                // Don't recharge while the player is still holding the Nitro button down.
+                self.cooldown_s = RECHARGE_DELAY_S;
+            } else if self.cooldown_s > 0.0 {
+                self.cooldown_s = (self.cooldown_s - dt).max(0.0);
+            } else if self.charge < 1.0 {
+                self.charge = (self.charge + RECHARGE_PER_SEC * dt).min(1.0);
+                if self.locked_out && self.charge >= REARM_CHARGE {
+                    self.locked_out = false;
+                }
+            }
+            0.0
+        }
+    }
+}
+
+fn encode_backup_kv(pairs: &[(String, String)]) -> String {
+    let mut out = String::from("# Universal Wheel backup store 1\n");
+    for (k, v) in pairs {
+        if k.contains('\t') || k.contains('\n') || v.contains('\n') {
+            continue;
+        }
+        out.push_str(k);
+        out.push('\t');
+        out.push_str(v);
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_backup_kv(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('\t') {
+            if !k.is_empty() {
+                out.push((String::from(k), String::from(v)));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod persist_win {
+    use super::*;
+    use viper::host::resolve_proc;
+    use viper_rt::sys::{self, WidePath};
+
+    type GetEnvVarW = unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32;
+
+    /// Ensures `<exe_dir>\mods` exists before `g.store().save()` tries to create
+    /// `<exe_dir>\mods\viper-universal-wheel` (prevents `CreateDirectoryW` failure on fresh
+    /// Vodka Launcher / `.viper-rt-*` runtime directories).
+    pub fn ensure_mods_dir() {
+        let dir = sys::exe_dir();
+        if !dir.is_empty() {
+            let _ = sys::create_dir(&WidePath::join(&[&dir], "mods"));
+        }
+    }
+
+    fn local_appdata_units() -> Option<Vec<u16>> {
+        let proc: GetEnvVarW = unsafe {
+            let p = resolve_proc("kernelbase.dll", "GetEnvironmentVariableW")
+                .or_else(|| resolve_proc("kernel32.dll", "GetEnvironmentVariableW"))?;
+            core::mem::transmute(p)
+        };
+        let mut name: Vec<u16> = "LOCALAPPDATA".encode_utf16().collect();
+        name.push(0);
+        let mut buf = [0u16; 520];
+        let n = unsafe { proc(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        Some(buf[..n].to_vec())
+    }
+
+    fn backup_file_path() -> Option<(WidePath, WidePath, WidePath)> {
+        let base = local_appdata_units()?;
+        let dir1 = WidePath::join(&[&base], "\\VIper");
+        let dir2 = WidePath::join(&[&base], "\\VIper\\universal-wheel");
+        let file = WidePath::join(&[&base], "\\VIper\\universal-wheel\\store.txt");
+        Some((dir1, dir2, file))
+    }
+
+    pub fn load_backup() -> Vec<(String, String)> {
+        let Some((_, _, file)) = backup_file_path() else {
+            return Vec::new();
+        };
+        let Some(bytes) = sys::read_file(&file, 256 * 1024) else {
+            return Vec::new();
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        parse_backup_kv(&text)
+    }
+
+    pub fn save_backup(pairs: &[(String, String)]) -> bool {
+        let Some((dir1, dir2, file)) = backup_file_path() else {
+            return false;
+        };
+        if !sys::create_dir(&dir1) || !sys::create_dir(&dir2) {
+            return false;
+        }
+        let text = encode_backup_kv(pairs);
+        sys::write_file_atomic(&file, text.as_bytes())
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+mod persist_win {
+    use super::*;
+    pub fn ensure_mods_dir() {}
+    pub fn load_backup() -> Vec<(String, String)> {
+        Vec::new()
+    }
+    pub fn save_backup(_pairs: &[(String, String)]) -> bool {
+        false
+    }
+}
+
 fn load_config(g: &Game<'_>, m_settings: &[(String, String)]) -> Config {
     let store = g.store();
-    let pairs = store.with_prefix("wheel.");
+    // NOTE: `viper::Store::with_prefix("wheel.")` STRIPS the `"wheel."` prefix from every key!
+    // Re-attach `"wheel."` so all key lookups and snapshot comparisons match `Config::to_kv()`.
+    let mut pairs: Vec<(String, String)> = store
+        .with_prefix("wheel.")
+        .into_iter()
+        .map(|(k, v)| (alloc::format!("wheel.{k}"), v))
+        .collect();
+
+    let has_primary_store = pairs
+        .iter()
+        .any(|(k, _)| k.starts_with("wheel.") && !k.starts_with("wheel.toml."));
+
+    let mut restored_from_backup = false;
+    if !has_primary_store {
+        let backup = persist_win::load_backup();
+        if backup
+            .iter()
+            .any(|(k, _)| k.starts_with("wheel.") && !k.starts_with("wheel.toml."))
+        {
+            pairs = backup;
+            restored_from_backup = true;
+            viper::log!(
+                "universal-wheel: restored {} keys from %LOCALAPPDATA%\\VIper\\universal-wheel\\store.txt backup",
+                pairs.len()
+            );
+        }
+    }
+
     let (cfg, snaps) = Config::load_merged(&pairs, m_settings);
-    // Persist updated Launcher TOML snapshot baseline (and any migrated config) so future launches
-    // only apply keys the player actually edits in the Launcher UI — never wiping in-game bindings!
+
+    // Persist restored backup or updated Launcher TOML snapshot baseline back to `store.txt`
+    // so future launches only apply keys the player actually edits in the Launcher UI.
     let mut dirty = false;
-    for (k, v) in snaps {
-        if pairs.iter().find(|(pk, _)| *pk == k).map(|(_, pv)| pv.as_str()) != Some(v.as_str()) {
+    if restored_from_backup {
+        for (k, v) in cfg.to_kv() {
             let _ = store.set(&k, &v);
             dirty = true;
         }
     }
+    for (k, v) in &snaps {
+        if pairs.iter().find(|(pk, _)| pk == k).map(|(_, pv)| pv.as_str()) != Some(v.as_str()) {
+            let _ = store.set(k, v);
+            dirty = true;
+        }
+    }
     if dirty {
+        persist_win::ensure_mods_dir();
         if let Err(e) = store.save() {
             viper::log!("universal-wheel: failed to save config snapshot: {e}");
         }
+    }
+    if has_primary_store && cfg.has_any_binding() {
+        let mut mirror = cfg.to_kv();
+        mirror.extend(snaps);
+        let _ = persist_win::save_backup(&mirror);
     }
     cfg
 }
 
 pub(crate) fn save_config(g: &Game<'_>, cfg: &Config) -> bool {
+    persist_win::ensure_mods_dir();
     let store = g.store();
-    for (k, v) in cfg.to_kv() {
-        if let Err(e) = store.set(&k, &v) {
+    let kv = cfg.to_kv();
+    for (k, v) in &kv {
+        if let Err(e) = store.set(k, v) {
             viper::log!("universal-wheel: store.set({k}) failed: {e}");
         }
     }
-    match store.save() {
+    let primary_ok = match store.save() {
         Ok(()) => true,
         Err(e) => {
             viper::log!("universal-wheel: failed to save bindings/settings to store.txt: {e}");
             false
         }
+    };
+    let backup_ok = persist_win::save_backup(&kv);
+    if !primary_ok && backup_ok {
+        viper::log!("universal-wheel: saved bindings/settings to %LOCALAPPDATA% backup fallback");
     }
+    primary_ok || backup_ok
 }
 
 fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
@@ -81,10 +460,13 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "steer_linearity_tenths",
         "steer_invert",
         "throttle_deadzone_pct",
+        "throttle_linearity_pct",
         "throttle_invert",
         "brake_deadzone_pct",
+        "brake_linearity_pct",
         "brake_invert",
         "clutch_deadzone_pct",
+        "clutch_linearity_pct",
         "clutch_invert",
         "handbrake_deadzone_pct",
         "handbrake_invert",
@@ -104,6 +486,10 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "btn_look_behind",
         "btn_camera",
         "btn_headlights",
+        "btn_signal_left",
+        "btn_signal_right",
+        "btn_radio",
+        "btn_nitro",
         "btn_gear_r",
         "btn_gear_1",
         "btn_gear_2",
@@ -119,9 +505,11 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "ffb_enabled",
         "ffb_strength_pct",
         "ffb_centering_pct",
+        "ffb_center_boost_pct",
         "ffb_rumble_pct",
         "ffb_impact_pct",
         "ffb_invert",
+        "nitro_strength_pct",
     ];
     let mut out = Vec::new();
     for k in keys {
@@ -135,7 +523,7 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
 fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     let now = g.now_ms();
     let driving = WAS_DRIVING.load(Ordering::Acquire) && !viper_rt::bus::any_menu_blocking(now);
-    let (enabled, has_bind, direct_bridge, has_clutch, has_h) = {
+    let (enabled, has_bind, direct_bridge, has_clutch, has_h, nitro_strength_pct) = {
         let st = state.borrow();
         (
             st.cfg.enabled,
@@ -143,6 +531,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
             st.cfg.mt_direct_bridge,
             st.cfg.axes[crate::mapping::AxisRole::Clutch as usize].is_some(),
             st.cfg.has_any_h_shifter_binding(),
+            st.cfg.nitro_strength_pct,
         )
     };
     let active = driving && enabled && has_bind;
@@ -159,6 +548,88 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     };
     let mut st = state.borrow_mut();
     st.mt.tick(g, now, active, direct_bridge, has_clutch, has_h, &out, btn_edges);
+
+    // 60 Hz race-safe progressive Nitro / Boost when bound wheel Nitro button is held.
+    let nitro_pressed = active && out.btn(crate::mapping::ButtonRole::Nitro);
+    let prev_ms = st.nitro.last_ms;
+    st.nitro.last_ms = now;
+    let dt_s = if prev_ms != 0 && now > prev_ms {
+        ((now - prev_ms) as f32 / 1000.0).clamp(0.004, 0.1)
+    } else {
+        MT_TICK_MS as f32 / 1000.0
+    };
+    if !active {
+        let _ = st.nitro.step(false, false, 0.0, nitro_strength_pct, dt_s);
+        return;
+    }
+    let was_active = st.nitro.active;
+    let hl_edge = (btn_edges & (1u32 << (crate::mapping::ButtonRole::Headlights as u32))) != 0;
+    let sig_l_edge = (btn_edges & (1u32 << (crate::mapping::ButtonRole::SignalLeft as u32))) != 0;
+    let sig_r_edge = (btn_edges & (1u32 << (crate::mapping::ButtonRole::SignalRight as u32))) != 0;
+
+    if let Ok(player) = g.player() {
+        if let Ok(Some(veh)) = player.vehicle() {
+            let veh_addr = veh.entity().address();
+            st.lights.sync_vehicle(veh_addr);
+
+            if hl_edge || sig_l_edge || sig_r_edge {
+                if let Ok(h) = veh.entity().handle() {
+                    if hl_edge {
+                        let (mode, fullbeam) = st.lights.on_headlight_press();
+                        veh_lights_native::apply_headlights(h, mode, fullbeam);
+                        if st.lights.log_count < 8 {
+                            st.lights.log_count += 1;
+                            let stage = match st.lights.headlight_stage {
+                                1 => "low",
+                                2 => "high",
+                                _ => "off",
+                            };
+                            viper::log!("universal-wheel: headlights -> {stage} (mode={mode}, fullbeam={fullbeam})");
+                        }
+                    }
+                    if sig_l_edge {
+                        let (l, r) = st.lights.on_signal_left_press();
+                        veh_lights_native::apply_indicators(h, l, r);
+                        if st.lights.log_count < 8 {
+                            st.lights.log_count += 1;
+                            viper::log!("universal-wheel: turn signals -> left={l} right={r}");
+                        }
+                    }
+                    if sig_r_edge {
+                        let (l, r) = st.lights.on_signal_right_press();
+                        veh_lights_native::apply_indicators(h, l, r);
+                        if st.lights.log_count < 8 {
+                            st.lights.log_count += 1;
+                            viper::log!("universal-wheel: turn signals -> left={l} right={r}");
+                        }
+                    }
+                }
+            }
+
+            if let (Ok(vel), Ok([_, fwd, up])) = (veh.velocity(), veh.basis()) {
+                let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
+                let grounded = up.z >= 0.45 && vel.z.abs() <= 4.0;
+                let dv = st.nitro.step(nitro_pressed, grounded, fwd_speed, nitro_strength_pct, dt_s);
+                if dv > 0.0001 {
+                    let next_vel = viper::Vec3::new(
+                        vel.x + fwd.x * dv,
+                        vel.y + fwd.y * dv,
+                        vel.z + fwd.z * dv * 0.35,
+                    );
+                    let _ = veh.entity().set_velocity(next_vel);
+                    if !was_active && st.nitro.log_count < 5 {
+                        st.nitro.log_count += 1;
+                        viper::log!(
+                            "universal-wheel: nitro boost engaged (strength={nitro_strength_pct}%, charge={:.0}%, fwd={fwd_speed:.1} m/s)",
+                            st.nitro.charge * 100.0
+                        );
+                    }
+                }
+                return;
+            }
+        }
+    }
+    let _ = st.nitro.step(false, false, 0.0, nitro_strength_pct, dt_s);
 }
 
 fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
@@ -292,7 +763,12 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
         if WAS_DRIVING.swap(false, Ordering::Relaxed) {
             viper::log!("universal-wheel: driving inactive (yielding controls & zeroing FFB)");
         }
-        state.borrow_mut().prev_veh_addr = 0;
+        {
+            let mut st = state.borrow_mut();
+            st.prev_veh_addr = 0;
+            st.nitro.reset_driving();
+            st.lights.reset_driving();
+        }
         worker::set_driving_state(false, 0.0);
         inject::set_active(false, false);
     }
@@ -541,5 +1017,86 @@ mod test_hook {
             ffb::last_active(),
             ffb::status_text(),
         );
+    }
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    #[test]
+    fn backup_kv_round_trips_bindings_and_settings() {
+        let mut cfg = Config::default();
+        cfg.enabled = true;
+        cfg.ffb_center_boost_pct = 120;
+        cfg.nitro_strength_pct = 150;
+        let kv = cfg.to_kv();
+        let text = encode_backup_kv(&kv);
+        let parsed = parse_backup_kv(&text);
+        assert_eq!(parsed, kv);
+    }
+
+    #[test]
+    fn nitro_state_accelerates_smoothly_respects_speed_cap_and_recharges() {
+        let mut nos = NitroState::new();
+        assert_eq!(nos.charge, 1.0);
+
+        // 1 s of continuous boost at 100% strength adds ~14 m/s and drains ~28.5% charge.
+        let mut total_dv = 0.0f32;
+        for _ in 0..50 {
+            total_dv += nos.step(true, true, 25.0, 100, 0.02);
+        }
+        assert!(total_dv > 13.5 && total_dv < 14.5, "expected ~14 m/s over 1s, got {total_dv}");
+        assert!(nos.charge > 0.65 && nos.charge < 0.78);
+        assert!(nos.active);
+
+        // Airborne or reversing must not fire.
+        assert_eq!(nos.step(true, false, 25.0, 100, 0.02), 0.0);
+        assert_eq!(nos.step(true, true, -2.0, 100, 0.02), 0.0);
+
+        // Speed at or above hard cap (82 m/s) tapers to 0.
+        assert_eq!(nos.step(true, true, 82.0, 100, 0.02), 0.0);
+
+        // Burn tank completely dry -> locks out until recharged past 15%.
+        for _ in 0..200 {
+            let _ = nos.step(true, true, 20.0, 100, 0.02);
+        }
+        assert_eq!(nos.charge, 0.0);
+        assert!(nos.locked_out);
+        assert_eq!(nos.step(true, true, 20.0, 100, 0.02), 0.0);
+
+        // Release for 2.0 s -> clears cooldown (0.65 s) and recharges past 15% re-arm threshold.
+        for _ in 0..100 {
+            let _ = nos.step(false, true, 20.0, 100, 0.02);
+        }
+        assert!(!nos.locked_out);
+        assert!(nos.charge >= 0.15);
+        assert!(nos.step(true, true, 20.0, 100, 0.02) > 0.2);
+    }
+
+    #[test]
+    fn vehicle_lights_and_turn_signals_cycle_and_cancel_cleanly() {
+        let mut ls = VehicleLightsState::new();
+        ls.sync_vehicle(0x1000);
+
+        // Headlights cycle: Off -> Low (2, false) -> High (2, true) -> Off (1, false).
+        assert_eq!(ls.on_headlight_press(), (2, false));
+        assert_eq!(ls.on_headlight_press(), (2, true));
+        assert_eq!(ls.on_headlight_press(), (1, false));
+        assert!(!ls.signal_left && !ls.signal_right, "headlights must never touch turn signals");
+
+        // Turn signals: Left ON cancels Right, Right ON cancels Left, second press cancels self.
+        assert_eq!(ls.on_signal_left_press(), (true, false));
+        assert_eq!(ls.on_signal_right_press(), (false, true));
+        assert_eq!(ls.on_signal_right_press(), (false, false));
+        assert_eq!(ls.on_signal_left_press(), (true, false));
+        assert_eq!(ls.on_signal_left_press(), (false, false));
+
+        // Switching vehicles resets state cleanly.
+        assert_eq!(ls.on_headlight_press(), (2, false));
+        assert_eq!(ls.on_signal_left_press(), (true, false));
+        ls.sync_vehicle(0x2000);
+        assert_eq!(ls.headlight_stage, 0);
+        assert!(!ls.signal_left && !ls.signal_right);
     }
 }

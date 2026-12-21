@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.1.6
+
+- **New: Configurable Pedal Linearity Curves (`50%`–`250%`, default `100%`)**:
+  - Added independent **Throttle Linearity** (`throttle_linearity_pct`), **Brake Linearity** (`brake_linearity_pct`), and **Clutch Linearity** (`clutch_linearity_pct`) power curves (`x^gamma`, `gamma = pct / 100.0`), applied after deadzone/range normalization and before Direct MT Bridge & game injection.
+  - Lower values (`< 100%`) sharpen initial pedal bite; higher values (`> 100%`) soften initial travel for finer throttle feathering, load-cell brake trail-braking, and clutch bite-point modulation; `100%` is exact linear identity.
+  - Exposed all three in **Tuning & Calibration** in-game (`50%`–`250%` in `10%` steps), persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`, with matching sliders in `viper_universal_wheel.ui.html`.
+
+## v0.1.5
+
+- **Fixed: In-game wheel, pedal & H-shifter bindings not persisting across restarts and Vodka Launcher updates:**
+  - Fixed a prefix-stripping mismatch in `load_config()` where `viper::Store::with_prefix("wheel.")` stripped `"wheel."` from every key returned from `mods/viper-universal-wheel/store.txt`, causing `Config::load_merged()` to treat `store.txt` as empty on every restart.
+  - Added automatic `<exe_dir>\mods` parent-directory creation before `store.save()` plus an automatic `%LOCALAPPDATA%\VIper\universal-wheel\store.txt` mirror/fallback backup so bindings survive Vodka Launcher updates and runtime switches.
+- **New: FFB Center Boost (`0%`–`200%`)**:
+  - Added **FFB Center Boost** to **Force Feedback (FFB)** in-game (`0%`–`200%` in `20%` steps), `mods/viper_universal_wheel.toml` (`ffb_center_boost_pct`), and `viper_universal_wheel.ui.html`, strengthening near-center & low-speed recentering torque with matched direct-drive damping.
+- **Fixed: Headlights & Camera Switch bindings + New Left / Right Turn Signal bindings**:
+  - Switched **Headlights** directly to GTA VI 1.0.2.1's native `VEHICLE::SET_VEHICLE_LIGHTS` + `VEHICLE::SET_VEHICLE_FULLBEAM` (cycles **Off → Low Beams → High Beams → Off** with zero D-Pad / turn-signal collisions) and corrected `Camera Switch` (`PAD_BIT_VIEW = 1 << 8`).
+  - Added **Left Turn Signal** (`btn_signal_left`) and **Right Turn Signal** (`btn_signal_right`) bindings powered by `VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS` with authentic blinker-stalk cancel logic.
+- **New: Radio (`btn_radio`) & Race-Safe Progressive Nitro / Boost (`btn_nitro`)**:
+  - Added **Radio (Tap/Wheel)** (`INPUT_VEH_RADIO_WHEEL` resolved via `ACTION_HASH_TABLE`, zero pad conflicts).
+  - Added **Nitro / Boost** button binding + configurable **Nitro / Boost Strength** (`25%`–`200%`) with 60 Hz progressive forward acceleration, 3.5 s tank / 6 s auto-recharge, and safe top-speed taper.
+- **Fixed: Occasional clutch-to-gear delay / missed H-shifter gear pass with Manual Transmission**:
+  - Upgraded Direct MT Bridge to level-triggered continuous synchromesh retry (`40 ms` cadence whenever clutch is past `45%` and gate is unengaged), same-tick `SetClutch` freshness before every shift, `16 ms` Neutral debounce, and `80 ms` clutch heartbeat.
+
 ## v0.1.4
 
 - **Fixed: Direct Manual Transmission Bridge disabled by old `MT Paddle Preset = Off` configs:**

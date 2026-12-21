@@ -54,10 +54,13 @@ static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     steer_linearity_tenths: 13,
     steer_invert: false,
     throttle_deadzone_pct: 3,
+    throttle_linearity_pct: 100,
     throttle_invert: false,
     brake_deadzone_pct: 3,
+    brake_linearity_pct: 100,
     brake_invert: false,
     clutch_deadzone_pct: 5,
+    clutch_linearity_pct: 100,
     clutch_invert: false,
     handbrake_deadzone_pct: 5,
     handbrake_invert: false,
@@ -68,9 +71,11 @@ static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_enabled: true,
     ffb_strength_pct: 70,
     ffb_centering_pct: 80,
+    ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
     ffb_impact_pct: 80,
     ffb_invert: false,
+    nitro_strength_pct: 100,
 });
 static CFG_GEN: AtomicU32 = AtomicU32::new(0);
 static SHARED_TELEM: TryCell<Telemetry> = TryCell::new(Telemetry {
@@ -179,10 +184,13 @@ static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     steer_linearity_tenths: 13,
     steer_invert: false,
     throttle_deadzone_pct: 3,
+    throttle_linearity_pct: 100,
     throttle_invert: false,
     brake_deadzone_pct: 3,
+    brake_linearity_pct: 100,
     brake_invert: false,
     clutch_deadzone_pct: 5,
+    clutch_linearity_pct: 100,
     clutch_invert: false,
     handbrake_deadzone_pct: 5,
     handbrake_invert: false,
@@ -193,9 +201,11 @@ static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_enabled: true,
     ffb_strength_pct: 70,
     ffb_centering_pct: 80,
+    ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
     ffb_impact_pct: 80,
     ffb_invert: false,
+    nitro_strength_pct: 100,
 });
 static FALLBACK_FFB_ENG: TryCell<FfbEngine> = TryCell::new(FfbEngine::new());
 static FALLBACK_FFB_DEV: TryCell<Option<DirectInputFfb>> = TryCell::new(None);

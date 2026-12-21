@@ -63,6 +63,7 @@ pub struct FfbSettings {
     pub enabled: bool,
     pub strength_pct: u8,
     pub centering_pct: u8,
+    pub center_boost_pct: u16,
     pub rumble_pct: u8,
     pub impact_pct: u8,
     pub invert: bool,
@@ -74,6 +75,7 @@ impl FfbSettings {
             enabled: cfg.ffb_enabled,
             strength_pct: cfg.ffb_strength_pct.min(100),
             centering_pct: cfg.ffb_centering_pct.min(100),
+            center_boost_pct: cfg.ffb_center_boost_pct.min(200),
             rumble_pct: cfg.ffb_rumble_pct.min(100),
             impact_pct: cfg.ffb_impact_pct.min(100),
             invert: cfg.ffb_invert,
@@ -246,15 +248,27 @@ impl FfbEngine {
         }
 
         let center_gain = cfg.centering_pct as f32 / 100.0;
+        let center_boost = (cfg.center_boost_pct as f32 / 100.0).clamp(0.0, 2.0);
         let rumble_gain = cfg.rumble_pct as f32 / 100.0;
         let impact_gain = cfg.impact_pct as f32 / 100.0;
         let air_scale = if telem.airborne { 0.08 } else { 1.0 };
         let boat_scale = if telem.is_boat { 0.55 } else { 1.0 };
 
-        // 1. Speed-sensitive Self-Aligning & Centering Torque.
+        // 1. Speed-sensitive Self-Aligning & Centering Torque (+ optional FFB Center Boost).
         //    Pulls opposite `wheel` (`-wheel`) with soft pneumatic-trail saturation.
-        let centering = if speed < 0.6 {
+        //    When `center_boost == 0.0`, this reduces identically to the baseline centering curve.
+        let trail_slope = 1.45 + center_boost * 1.1;
+        let boost_gain = 1.0 + center_boost * 0.75;
+        let centering = if center_gain <= 0.001 {
             0.0
+        } else if speed < 0.6 {
+            if center_boost > 0.0 {
+                let trail = soft_sat(wheel * trail_slope);
+                (-trail * (0.12 * center_boost) * center_gain * air_scale * boat_scale)
+                    .clamp(-0.95, 0.95)
+            } else {
+                0.0
+            }
         } else {
             let speed_ramp = if fwd >= 0.0 {
                 // Smooth rise up to 14 m/s (~50 km/h), mild highway weight growth up to 1.22x.
@@ -265,8 +279,14 @@ impl FfbEngine {
                 // Gentle reverse centering so backing up doesn't snap.
                 ((-fwd) / 10.0).clamp(0.0, 1.0) * 0.35
             };
-            let trail = soft_sat(wheel * 1.45);
-            -trail * speed_ramp * 0.62 * center_gain * air_scale * boat_scale
+            let eff_ramp = if center_boost > 0.0 {
+                speed_ramp + (0.28 * center_boost) * (1.0 - speed_ramp.min(1.0))
+            } else {
+                speed_ramp
+            };
+            let trail = soft_sat(wheel * trail_slope);
+            (-trail * eff_ramp * 0.62 * boost_gain * center_gain * air_scale * boat_scale)
+                .clamp(-0.95, 0.95)
         };
 
         // 2. Lateral G / Drift Counter-Steer Pull.
@@ -281,8 +301,11 @@ impl FfbEngine {
         };
 
         // 3. Procedural Steering Velocity Damper (prevents DD oscillation, gives light static tire feel).
-        let damp_k = if speed < 0.8 { 0.05 } else { 0.10 + (speed / 30.0).clamp(0.0, 0.08) };
-        let damper = (-self.wheel_vel * damp_k * (0.4 + 0.6 * center_gain)).clamp(-0.25, 0.25);
+        //    Scales gently with `center_boost` so high recentering boost stays rock-steady on DD bases.
+        let damp_k = (if speed < 0.8 { 0.05 } else { 0.10 + (speed / 30.0).clamp(0.0, 0.08) })
+            + 0.045 * center_boost;
+        let damp_lim = if center_boost > 0.0 { 0.32 } else { 0.25 };
+        let damper = (-self.wheel_vel * damp_k * (0.4 + 0.6 * center_gain)).clamp(-damp_lim, damp_lim);
 
         // 4. Road Surface / Off-Road / Curb Rumble.
         self.rumble_env *= exp_neg_f32(dt * 6.5);
@@ -516,11 +539,12 @@ pub fn status_summary() -> String {
 /// Formats a diagnostic line for `Log Full Device & Axis Snapshot`.
 pub fn diagnostic_line(cfg: &Config) -> String {
     format!(
-        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% rmb={}% imp={}% inv={} mag={} updates={}",
+        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% inv={} mag={} updates={}",
         status_text(),
         cfg.ffb_enabled,
         cfg.ffb_strength_pct,
         cfg.ffb_centering_pct,
+        cfg.ffb_center_boost_pct,
         cfg.ffb_rumble_pct,
         cfg.ffb_impact_pct,
         cfg.ffb_invert,
@@ -1498,6 +1522,7 @@ mod tests {
             enabled: true,
             strength_pct: 100,
             centering_pct: 100,
+            center_boost_pct: 0,
             rumble_pct: 100,
             impact_pct: 100,
             invert: false,
@@ -1686,5 +1711,48 @@ mod tests {
         assert!(!eng.test_pulse_active());
         assert_eq!(last.magnitude, 0);
         assert!(!last.active);
+    }
+
+    #[test]
+    fn center_boost_strengthens_low_speed_and_near_center_recentering_safely() {
+        let mut eng_base = FfbEngine::new();
+        let mut eng_boost = FfbEngine::new();
+        let mut cfg_base = default_ffb();
+        cfg_base.rumble_pct = 0;
+        cfg_base.impact_pct = 0;
+        cfg_base.center_boost_pct = 0;
+
+        let mut cfg_boost = cfg_base;
+        cfg_boost.center_boost_pct = 100;
+
+        // Low-speed city turn (4 m/s, 25% right turn): boosted centering should pull noticeably stronger left.
+        let mut base_out = FfbOutput::default();
+        let mut boost_out = FfbOutput::default();
+        for i in 1..=20 {
+            base_out = eng_base.step(cfg_base, &road_telem(4.0, 0.0, i), 0.25, 0.016);
+            boost_out = eng_boost.step(cfg_boost, &road_telem(4.0, 0.0, i), 0.25, 0.016);
+        }
+        assert!(base_out.centering < 0.0);
+        assert!(
+            boost_out.centering < base_out.centering * 2.0,
+            "100% center boost should strongly increase low-speed near-center pull: base={}, boost={}",
+            base_out.centering,
+            boost_out.centering
+        );
+        assert!(boost_out.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // Max boost (200%) at highway speed and full lock stays safely within DirectInput bounds.
+        let mut cfg_max = cfg_boost;
+        cfg_max.center_boost_pct = 200;
+        let mut eng_max = FfbEngine::new();
+        let max_out = eng_max.step(cfg_max, &road_telem(35.0, 0.0, 1), 1.0, 0.016);
+        assert!(max_out.centering.abs() <= 0.9501);
+        assert!(max_out.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // Centering = 0% disables centering even when center_boost > 0%.
+        let mut cfg_zero = cfg_max;
+        cfg_zero.centering_pct = 0;
+        let zero_out = eng_max.step(cfg_zero, &road_telem(15.0, 0.0, 2), 0.6, 0.016);
+        assert_eq!(zero_out.centering, 0.0);
     }
 }

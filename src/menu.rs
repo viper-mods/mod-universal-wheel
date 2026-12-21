@@ -18,7 +18,7 @@ use crate::mapping::{
     AxisRole, ButtonRole, Config, LearnKind, LearnResult, LearnSession, STEER_LOCK_OPTIONS,
 };
 use crate::mt_bridge::{self, MtBridgeState};
-use crate::{ffb, hid, save_config, worker, NitroState, VehicleLightsState};
+use crate::{ffb, hid, save_config, udp_telemetry, worker, NitroState, VehicleLightsState};
 
 const PAGE_MAIN: u32 = 1;
 const PAGE_AXES: u32 = 2;
@@ -27,6 +27,7 @@ const PAGE_SHIFTER: u32 = 7;
 const PAGE_TUNING: u32 = 4;
 const PAGE_DEVICES: u32 = 5;
 const PAGE_FFB: u32 = 6;
+const PAGE_HF8: u32 = 8;
 
 pub struct WheelState {
     pub cfg: Config,
@@ -43,6 +44,7 @@ pub struct WheelState {
     pub prev_vert: f32,
     pub prev_up: [f32; 3],
     pub telem_seq: u32,
+    pub hf8_was_active: bool,
 }
 
 impl WheelState {
@@ -62,6 +64,7 @@ impl WheelState {
             prev_vert: 0.0,
             prev_up: [0.0, 0.0, 1.0],
             telem_seq: 0,
+            hf8_was_active: false,
         }
     }
 }
@@ -103,6 +106,9 @@ impl WheelMenu {
             Row::submenu("Force Feedback (FFB)")
                 .detail(if st.cfg.ffb_enabled { format!("{}%", st.cfg.ffb_strength_pct) } else { String::from("Off") })
                 .description("DirectInput8 FFB: strength, centering/drift, road rumble, impacts, invert & test pulse"),
+            Row::submenu("HF8 Pro / HFS Telemetry")
+                .detail(if st.cfg.hf8_udp_enabled { format!(":{}", st.cfg.hf8_udp_port) } else { String::from("Off") })
+                .description("Opt-in 60 Hz Forza Horizon 5 UDP telemetry for Next Level Racing HF8 Pro (NLR HFS) & SimHub"),
             Row::submenu("Detected Devices & Live Axes")
                 .description("Inspect all connected USB wheels/pedals, live values & dump diagnostic log"),
             Row::action("Save Bindings & Settings")
@@ -314,6 +320,26 @@ impl WheelMenu {
         ]
     }
 
+    fn hf8_rows(cfg: &Config) -> Vec<Row> {
+        let ip = udp_telemetry::format_ipv4(cfg.hf8_udp_ip);
+        vec![
+            Row::toggle("HF8 Pro / NLR HFS (UDP)", cfg.hf8_udp_enabled)
+                .description("Stream 60 Hz Forza Horizon 5 (324B) UDP telemetry to NLR HFS / SimHub (off by default)"),
+            Row::action("UDP Telemetry Status")
+                .detail(udp_telemetry::status_summary(cfg.hf8_udp_enabled, cfg.hf8_udp_ip, cfg.hf8_udp_port))
+                .description(format!("Target: {ip}:{} | In NLR HFS select Forza Horizon 5 profile on port 4123", cfg.hf8_udp_port)),
+            Row::action("Target UDP Port")
+                .detail(format!("{}", cfg.hf8_udp_port))
+                .description("Enter: cycle 4123 (NLR HFS default) / 5300 / 5301 / 5555 (custom IP/port in Launcher UI)"),
+            Row::action("Telemetry Intensity")
+                .detail(format!("{}%", cfg.hf8_udp_intensity_pct))
+                .description("Enter: cycle 25%..200% acceleration, curb & road rumble scale (100% default)"),
+            Row::action("Test HF8 Pulse")
+                .detail(if udp_telemetry::test_pulse_active() { "Sending..." } else { "Enter" })
+                .description("Send a 1.2 s multi-zone RPM/G-force/curb test burst to HF8 Pro even while parked"),
+        ]
+    }
+
     fn devices_rows(devs: &[InputDevice]) -> Vec<Row> {
         let out = worker::latest_outputs();
         let fmt_opt = |v: Option<f32>| match v {
@@ -389,6 +415,7 @@ impl WheelMenu {
             PAGE_SHIFTER => page.set_rows(Self::shifter_rows(&st)),
             PAGE_TUNING => page.set_rows(Self::tuning_rows(&st.cfg)),
             PAGE_FFB => page.set_rows(Self::ffb_rows(&st.cfg)),
+            PAGE_HF8 => page.set_rows(Self::hf8_rows(&st.cfg)),
             PAGE_DEVICES => page.set_rows(Self::devices_rows(&devs)),
             _ => {}
         }
@@ -490,7 +517,7 @@ impl MenuHandler for WheelMenu {
         };
         if should_refresh {
             let pid = menu.page().map(|p| p.id).unwrap_or(0);
-            if matches!(pid, PAGE_MAIN | PAGE_AXES | PAGE_BUTTONS | PAGE_SHIFTER | PAGE_FFB | PAGE_DEVICES) {
+            if matches!(pid, PAGE_MAIN | PAGE_AXES | PAGE_BUTTONS | PAGE_SHIFTER | PAGE_FFB | PAGE_HF8 | PAGE_DEVICES) {
                 self.refresh_current_page(menu);
             }
         }
@@ -530,10 +557,14 @@ impl MenuHandler for WheelMenu {
                     menu.push(Page::new(PAGE_FFB, "Force Feedback", Self::ffb_rows(&st.cfg)));
                 }
                 (PAGE_MAIN, 7) => {
+                    let st = self.state.borrow();
+                    menu.push(Page::new(PAGE_HF8, "HF8 Pro / HFS", Self::hf8_rows(&st.cfg)));
+                }
+                (PAGE_MAIN, 8) => {
                     let devs = worker::latest_devices();
                     menu.push(Page::new(PAGE_DEVICES, "USB Devices", Self::devices_rows(&devs)));
                 }
-                (PAGE_MAIN, 8) => {
+                (PAGE_MAIN, 9) => {
                     let cfg_copy = self.state.borrow().cfg.clone();
                     let (ax, gen, h) = cfg_copy.binding_counts();
                     let ok = save_config(g, &cfg_copy);
@@ -829,6 +860,61 @@ impl MenuHandler for WheelMenu {
                     }
                     self.refresh_current_page(menu);
                 }
+                (PAGE_HF8, r) => {
+                    let mut note: Option<String> = None;
+                    let mut should_save = false;
+                    let cfg_copy = {
+                        let mut st = self.state.borrow_mut();
+                        match r {
+                            1 => {
+                                note = Some(format!(
+                                    "HF8 UDP: {}",
+                                    udp_telemetry::status_summary(
+                                        st.cfg.hf8_udp_enabled,
+                                        st.cfg.hf8_udp_ip,
+                                        st.cfg.hf8_udp_port,
+                                    )
+                                ));
+                            }
+                            2 => {
+                                let presets = udp_telemetry::UDP_PORT_PRESETS;
+                                let idx = presets
+                                    .iter()
+                                    .position(|&p| p == st.cfg.hf8_udp_port)
+                                    .map(|i| (i + 1) % presets.len())
+                                    .unwrap_or(0);
+                                st.cfg.hf8_udp_port = presets[idx];
+                                should_save = true;
+                            }
+                            3 => {
+                                st.cfg.hf8_udp_intensity_pct = if st.cfg.hf8_udp_intensity_pct >= 200 {
+                                    25
+                                } else {
+                                    (st.cfg.hf8_udp_intensity_pct + 25).min(200)
+                                };
+                                should_save = true;
+                            }
+                            4 => {
+                                udp_telemetry::request_test_pulse();
+                                note = Some(format!(
+                                    "Sending 1.2 s HF8 Pro test telemetry burst to {}:{}...",
+                                    udp_telemetry::format_ipv4(st.cfg.hf8_udp_ip),
+                                    st.cfg.hf8_udp_port
+                                ));
+                            }
+                            _ => {}
+                        }
+                        st.cfg.clone()
+                    };
+                    if should_save {
+                        save_config(g, &cfg_copy);
+                        worker::publish_config(&cfg_copy);
+                    }
+                    if let Some(msg) = note {
+                        let _ = g.notify(&msg);
+                    }
+                    self.refresh_current_page(menu);
+                }
                 (PAGE_DEVICES, r) => {
                     let total = menu.page().map(|p| p.rows.len()).unwrap_or(0);
                     if total >= 2 && r == total - 2 {
@@ -876,6 +962,12 @@ impl MenuHandler for WheelMenu {
                         }
                         (PAGE_FFB, 0) => st.cfg.ffb_enabled = on,
                         (PAGE_FFB, 7) => st.cfg.ffb_invert = on,
+                        (PAGE_HF8, 0) => {
+                            st.cfg.hf8_udp_enabled = on;
+                            if !on {
+                                udp_telemetry::shutdown();
+                            }
+                        }
                         _ => {}
                     }
                     st.cfg.clone()
@@ -903,6 +995,7 @@ mod tests {
             "H-Pattern Shifter",
             "Tuning & Calib",
             "Force Feedback",
+            "HF8 Pro / HFS",
             "USB Devices",
         ];
         for t in titles {
@@ -917,6 +1010,7 @@ mod tests {
             WheelMenu::shifter_rows(&st),
             WheelMenu::tuning_rows(&st.cfg),
             WheelMenu::ffb_rows(&st.cfg),
+            WheelMenu::hf8_rows(&st.cfg),
             WheelMenu::devices_rows(&[]),
         ] {
             assert!(!rows.is_empty());

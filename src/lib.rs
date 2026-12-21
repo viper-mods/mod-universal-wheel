@@ -11,6 +11,7 @@ mod inject;
 mod mapping;
 mod menu;
 mod mt_bridge;
+mod udp_telemetry;
 mod winmm;
 mod worker;
 
@@ -26,7 +27,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.7";
+const MOD_VERSION: &str = "0.1.8-beta.1";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 
@@ -524,6 +525,10 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "ffb_impact_pct",
         "ffb_invert",
         "nitro_strength_pct",
+        "hf8_udp_enabled",
+        "hf8_udp_ip",
+        "hf8_udp_port",
+        "hf8_udp_intensity_pct",
     ];
     let mut out = Vec::new();
     for k in keys {
@@ -537,7 +542,18 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
 fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     let now = g.now_ms();
     let driving = WAS_DRIVING.load(Ordering::Acquire) && !viper_rt::bus::any_menu_blocking(now);
-    let (enabled, has_bind, direct_bridge, has_clutch, has_h, nitro_strength_pct) = {
+    let (
+        enabled,
+        has_bind,
+        direct_bridge,
+        has_clutch,
+        has_h,
+        nitro_strength_pct,
+        hf8_enabled,
+        hf8_ip,
+        hf8_port,
+        hf8_intensity,
+    ) = {
         let st = state.borrow();
         (
             st.cfg.enabled,
@@ -546,6 +562,10 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
             st.cfg.axes[crate::mapping::AxisRole::Clutch as usize].is_some(),
             st.cfg.has_any_h_shifter_binding(),
             st.cfg.nitro_strength_pct,
+            st.cfg.hf8_udp_enabled,
+            st.cfg.hf8_udp_ip,
+            st.cfg.hf8_udp_port,
+            st.cfg.hf8_udp_intensity_pct,
         )
     };
     let active = driving && enabled && has_bind;
@@ -572,8 +592,20 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     } else {
         MT_TICK_MS as f32 / 1000.0
     };
+    let dt_ms = (dt_s * 1000.0) as u32;
     if !active {
         let _ = st.nitro.step(false, false, 0.0, nitro_strength_pct, dt_s);
+        if udp_telemetry::test_pulse_active() {
+            udp_telemetry::tick_test_pulse(hf8_ip, hf8_port, hf8_intensity, now as u32, dt_ms);
+        } else if hf8_enabled && st.hf8_was_active {
+            st.hf8_was_active = false;
+            let stop_pkt = udp_telemetry::encode_fh5_packet(&udp_telemetry::ForzaTelemetryInput {
+                is_race_on: false,
+                timestamp_ms: now as u32,
+                ..udp_telemetry::ForzaTelemetryInput::default()
+            });
+            udp_telemetry::send_packet(hf8_ip, hf8_port, &stop_pkt);
+        }
         return;
     }
     let was_active = st.nitro.active;
@@ -629,7 +661,47 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
             if let (Ok(vel), Ok([right, fwd, up])) = (veh.velocity(), veh.basis()) {
                 // 60 Hz FFB telemetry sampling (velocity deltas, roll/pitch curb jerk & collision flag).
                 let vtype = st.active_vtype;
-                publish_vehicle_telemetry(&mut st, veh_addr, vtype, vel, [right, fwd, up], collided);
+                let telem = publish_vehicle_telemetry(&mut st, veh_addr, vtype, vel, [right, fwd, up], collided);
+
+                // Opt-in 60 Hz NLR HFS / HF8 Pro (Forza Horizon 5 324-byte) UDP telemetry broadcast.
+                if hf8_enabled {
+                    st.hf8_was_active = true;
+                    let pos = veh
+                        .entity()
+                        .position()
+                        .map(|p| [p.x, p.y, p.z])
+                        .unwrap_or([0.0; 3]);
+                    let pkt = udp_telemetry::encode_fh5_packet(&udp_telemetry::ForzaTelemetryInput {
+                        is_race_on: true,
+                        timestamp_ms: now as u32,
+                        speed_ms: telem.speed_ms,
+                        fwd_speed_ms: telem.fwd_speed_ms,
+                        lat_speed_ms: telem.lat_speed_ms,
+                        vert_speed_ms: telem.vert_speed_ms,
+                        dv_fwd: telem.dv_fwd,
+                        dv_lat: telem.dv_lat,
+                        dv_vert: telem.dv_vert,
+                        d_roll: telem.d_roll,
+                        d_pitch: telem.d_pitch,
+                        yaw: 0.0,
+                        pitch: fwd.z.clamp(-1.0, 1.0),
+                        roll: (-right.z).clamp(-1.0, 1.0),
+                        pos,
+                        collided: telem.collided,
+                        airborne: telem.airborne,
+                        steer: out.steer.unwrap_or(0.0),
+                        throttle: out.throttle.unwrap_or(0.0),
+                        brake: out.brake.unwrap_or(0.0),
+                        clutch: out.clutch.unwrap_or(0.0),
+                        handbrake: out.handbrake.unwrap_or(0.0),
+                        gear_hint: out.active_h_gear(),
+                        intensity_pct: hf8_intensity,
+                        dt_s,
+                    });
+                    udp_telemetry::send_packet(hf8_ip, hf8_port, &pkt);
+                } else if udp_telemetry::test_pulse_active() {
+                    udp_telemetry::tick_test_pulse(hf8_ip, hf8_port, hf8_intensity, now as u32, dt_ms);
+                }
 
                 let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
                 let grounded = up.z >= 0.45 && vel.z.abs() <= 4.0;
@@ -663,7 +735,7 @@ fn publish_vehicle_telemetry(
     vel: viper::Vec3,
     basis: [viper::Vec3; 3],
     collided: bool,
-) -> f32 {
+) -> ffb::Telemetry {
     let [right, fwd, up] = basis;
     let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
     let lat_speed = vel.x * right.x + vel.y * right.y + vel.z * right.z;
@@ -719,7 +791,7 @@ fn publish_vehicle_telemetry(
         seq: st.telem_seq,
     };
     worker::set_telemetry(telem);
-    fwd_speed
+    telem
 }
 
 fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
@@ -773,7 +845,7 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                                 .ok()
                                 .map(veh_lights_native::has_collided)
                                 .unwrap_or(false);
-                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided);
+                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided).fwd_speed_ms;
                         }
                     } else {
                         fwd_speed = st.prev_fwd;
@@ -883,6 +955,7 @@ fn register(m: &mut Mod) {
         viper::log!("universal-wheel: unloading — stopping USB reader and restoring hooks");
         st_unload.borrow_mut().mt.release_on_unload(g);
         worker::set_driving_state(false, 0.0);
+        udp_telemetry::shutdown();
         inject::uninstall();
         worker::stop();
         Ok(())

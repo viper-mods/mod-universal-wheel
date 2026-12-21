@@ -117,7 +117,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.7</span></h1>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.8-beta.1</span></h1>
       <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
@@ -373,6 +373,46 @@
     </div>
   </div>
 
+  <!-- 2c. Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry -->
+  <div class="card" id="secHf8">
+    <div class="card-head" data-toggle="secHf8">
+      <span class="card-title"><span class="chev">&#9662;</span>HF8 Pro / NLR HFS Telemetry (UDP)</span>
+      <span id="hf8Badge" class="badge">Off</span>
+    </div>
+    <div class="card-body">
+      <p class="note" style="margin-bottom:10px;">
+        <strong>2-Step NLR HFS Setup (HF8 Pro):</strong> 1) Open <strong>Next Level Racing HFS</strong> and select the <strong>Forza Horizon 5</strong> profile (default UDP port <code>4123</code>). 2) Enable <strong>HF8 Pro / NLR HFS Telemetry</strong> below and drive (or use <em>HF8 Pro / HFS &rarr; Test HF8 Pulse</em> in-game)! Also compatible with SimHub ShakeIt Motors (Forza Horizon 5).
+      </p>
+      <div class="row">
+        <div class="row-info">
+          <strong>HF8 Pro / NLR HFS Telemetry (UDP)</strong>
+          <span>Opt-in 60 Hz Forza Horizon 5 "Data Out" (324-byte) UDP broadcaster for 8-zone RPM, gear shift, lateral G, curb/road rumble &amp; crash haptics.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="hf8_udp_enabled" /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Target IP &amp; Port</strong>
+          <span>Default <code>127.0.0.1</code> port <code>4123</code> (NLR HFS default for Forza Horizon 5; SimHub typically uses <code>5300</code> or <code>5301</code>).</span>
+        </div>
+        <div class="ctrl">
+          <input type="text" id="hf8_udp_ip" value="127.0.0.1" style="width:112px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-family:monospace;font-size:12px;" />
+          <input type="number" id="hf8_udp_port" min="1024" max="65535" step="1" value="4123" style="width:74px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-family:monospace;font-size:12px;" />
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Telemetry Intensity / Road Rumble</strong>
+          <span>Scales G-forces, curb/sidewalk rumble &amp; crash spikes sent to HF8 Pro (25%–200%, 100% default).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="hf8_udp_intensity_pct" min="25" max="200" step="5" value="100" />
+          <span class="val-pill" id="val_hf8_udp_intensity_pct">100%</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 3. Saved Multi-Device Bindings -->
   <div class="card" id="secBindings">
     <div class="card-head" data-toggle="secBindings">
@@ -441,6 +481,10 @@
     ffb_impact_pct: 100,
     ffb_invert: false,
     nitro_strength_pct: 100,
+    hf8_udp_enabled: false,
+    hf8_udp_ip: "127.0.0.1",
+    hf8_udp_port: 4123,
+    hf8_udp_intensity_pct: 100,
     axis_steer: "",
     axis_throttle: "",
     axis_brake: "",
@@ -597,6 +641,10 @@
     $("ffb_impact_pct").value = String(numVal(m.ffb_impact_pct, DEFAULTS.ffb_impact_pct));
     $("ffb_invert").checked = boolVal(m.ffb_invert, DEFAULTS.ffb_invert);
     $("nitro_strength_pct").value = String(numVal(m.nitro_strength_pct, DEFAULTS.nitro_strength_pct));
+    $("hf8_udp_enabled").checked = boolVal(m.hf8_udp_enabled, DEFAULTS.hf8_udp_enabled);
+    $("hf8_udp_ip").value = (typeof m.hf8_udp_ip === "string" && m.hf8_udp_ip.trim()) ? m.hf8_udp_ip.trim() : DEFAULTS.hf8_udp_ip;
+    $("hf8_udp_port").value = String(numVal(m.hf8_udp_port, DEFAULTS.hf8_udp_port));
+    $("hf8_udp_intensity_pct").value = String(numVal(m.hf8_udp_intensity_pct, DEFAULTS.hf8_udp_intensity_pct));
     updatePills();
     renderBindings();
   }
@@ -628,6 +676,13 @@
     $("val_ffb_rumble_pct").textContent = $("ffb_rumble_pct").value + "%";
     $("val_ffb_impact_pct").textContent = $("ffb_impact_pct").value + "%";
     $("val_nitro_strength_pct").textContent = $("nitro_strength_pct").value + "%";
+    const hf8On = $("hf8_udp_enabled").checked;
+    const hb = $("hf8Badge");
+    if (hb) {
+      hb.textContent = hf8On ? (":" + $("hf8_udp_port").value) : "Off";
+      hb.className = hf8On ? "badge live" : "badge";
+    }
+    $("val_hf8_udp_intensity_pct").textContent = $("hf8_udp_intensity_pct").value + "%";
   }
 
   function collectIntoDoc() {
@@ -661,6 +716,10 @@
     m.ffb_impact_pct = Number($("ffb_impact_pct").value);
     m.ffb_invert = $("ffb_invert").checked;
     m.nitro_strength_pct = Number($("nitro_strength_pct").value);
+    m.hf8_udp_enabled = $("hf8_udp_enabled").checked;
+    m.hf8_udp_ip = ($("hf8_udp_ip").value || "127.0.0.1").trim();
+    m.hf8_udp_port = Number($("hf8_udp_port").value) || 4123;
+    m.hf8_udp_intensity_pct = Number($("hf8_udp_intensity_pct").value);
     // Never write empty placeholder strings for unset axis/button bindings into TOML
     // so editing Launcher tuning sliders never shadows in-game `store.txt` bindings.
     BIND_ROWS.forEach((r) => {
@@ -703,7 +762,8 @@
     "brake_deadzone_pct", "brake_linearity_pct", "brake_invert",
     "clutch_deadzone_pct", "clutch_linearity_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert",
     "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_center_boost_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_invert",
-    "nitro_strength_pct"
+    "nitro_strength_pct",
+    "hf8_udp_enabled", "hf8_udp_ip", "hf8_udp_port", "hf8_udp_intensity_pct"
   ].forEach((id) => {
     const el = $(id);
     if (!el) return;

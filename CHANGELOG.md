@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.8-beta.1
+
+- **New: Opt-In Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry (Forza Horizon 5 "Data Out" 324-byte, 60 Hz)**:
+  - Broadcasts full 324-byte Forza Horizon 5 "Data Out" UDP packets at 60 Hz (`ws2_32.dll` dynamically loaded via PEB/`LoadLibraryW`, zero static PE imports) to `127.0.0.1:4123` (NLR HFS default Forza Horizon 5 port; IP & port configurable).
+  - Feeds real GTA VI telemetry into all 8 HF8 Pro zones: `IsRaceOn`, smooth RPM/gear curve, 3-axis local G-forces + crash spikes, per-corner directional curb/sidewalk `SurfaceRumble` & `WheelOnRumbleStrip`, tire slip ratios, wheel rotation speed, suspension travel, speed, steering, and pedals.
+  - Added **HF8 Pro / HFS Telemetry** submenu in-game (including **Test HF8 Pulse** to test all 8 zones while parked!) and a dedicated **HF8 Pro / NLR HFS Telemetry (UDP)** card in `viper_universal_wheel.ui.html` (off by default, persisted across `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`).
+
 ## v0.1.7
 
 - **New: Refined Collision, Crash & Sidewalk/Curb FFB Jolts (`Impact / Curb FFB` `0%`–`200%`)**:

@@ -434,6 +434,14 @@ pub struct Config {
     pub ffb_invert: bool,
     /// v0.1.5-beta.2: Nitro / Boost forward acceleration strength (`25..=200%`, default `100`).
     pub nitro_strength_pct: u8,
+    /// v0.1.8: Opt-in Next Level Racing HF8 Pro / NLR HFS (Forza Horizon 5 324-byte UDP) telemetry.
+    pub hf8_udp_enabled: bool,
+    /// Target IPv4 address for UDP telemetry (default `127.0.0.1`).
+    pub hf8_udp_ip: [u8; 4],
+    /// Target UDP port (default `4123`, NLR HFS Forza Horizon 5 default).
+    pub hf8_udp_port: u16,
+    /// Telemetry acceleration & road/curb rumble intensity (`25..=200%`, default `100`).
+    pub hf8_udp_intensity_pct: u16,
 }
 
 impl Default for Config {
@@ -470,6 +478,10 @@ impl Default for Config {
             ffb_impact_pct: 100,
             ffb_invert: false,
             nitro_strength_pct: 100,
+            hf8_udp_enabled: false,
+            hf8_udp_ip: [127, 0, 0, 1],
+            hf8_udp_port: crate::udp_telemetry::DEFAULT_NLR_HFS_PORT,
+            hf8_udp_intensity_pct: 100,
         }
     }
 }
@@ -549,6 +561,10 @@ impl Config {
         kv.push((String::from("wheel.ffb_impact"), format!("{}", self.ffb_impact_pct)));
         kv.push((String::from("wheel.ffb_invert"), b(self.ffb_invert)));
         kv.push((String::from("wheel.nitro_strength"), format!("{}", self.nitro_strength_pct)));
+        kv.push((String::from("wheel.hf8_enabled"), b(self.hf8_udp_enabled)));
+        kv.push((String::from("wheel.hf8_ip"), crate::udp_telemetry::format_ipv4(self.hf8_udp_ip)));
+        kv.push((String::from("wheel.hf8_port"), format!("{}", self.hf8_udp_port)));
+        kv.push((String::from("wheel.hf8_intensity"), format!("{}", self.hf8_udp_intensity_pct)));
         for role in AxisRole::ALL {
             let val = self.axes[role as usize]
                 .as_ref()
@@ -678,6 +694,29 @@ impl Config {
             .and_then(|s| s.trim().parse::<u8>().ok())
         {
             self.nitro_strength_pct = v.clamp(25, 200);
+        }
+        if let Some(v) = get("wheel.hf8_enabled").or_else(|| get("hf8_udp_enabled")).and_then(parse_bool) {
+            self.hf8_udp_enabled = v;
+        }
+        if let Some(ip) = get("wheel.hf8_ip")
+            .or_else(|| get("hf8_udp_ip"))
+            .and_then(crate::udp_telemetry::parse_ipv4)
+        {
+            self.hf8_udp_ip = ip;
+        }
+        if let Some(v) = get("wheel.hf8_port")
+            .or_else(|| get("hf8_udp_port"))
+            .and_then(|s| s.trim().parse::<u16>().ok())
+        {
+            if v >= 1024 {
+                self.hf8_udp_port = v;
+            }
+        }
+        if let Some(v) = get("wheel.hf8_intensity")
+            .or_else(|| get("hf8_udp_intensity_pct"))
+            .and_then(|s| s.trim().parse::<u16>().ok())
+        {
+            self.hf8_udp_intensity_pct = v.clamp(25, 200);
         }
         for role in AxisRole::ALL {
             let k1 = format!("wheel.axis.{}", role.key());
@@ -857,7 +896,7 @@ impl Config {
             self.mt_shift_preset.label(),
         ));
         lines.push(format!(
-            "  ffb: enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% inv={} | nitro={}%",
+            "  ffb: enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% inv={} | nitro={}% | hf8_udp={} {}:{} ({}%)",
             self.ffb_enabled,
             self.ffb_strength_pct,
             self.ffb_centering_pct,
@@ -866,6 +905,10 @@ impl Config {
             self.ffb_impact_pct,
             self.ffb_invert,
             self.nitro_strength_pct,
+            self.hf8_udp_enabled,
+            crate::udp_telemetry::format_ipv4(self.hf8_udp_ip),
+            self.hf8_udp_port,
+            self.hf8_udp_intensity_pct,
         ));
         for role in AxisRole::ALL {
             if let Some(b) = &self.axes[role as usize] {

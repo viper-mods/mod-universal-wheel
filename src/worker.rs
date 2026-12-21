@@ -76,6 +76,10 @@ static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_impact_pct: 100,
     ffb_invert: false,
     nitro_strength_pct: 100,
+    hf8_udp_enabled: false,
+    hf8_udp_ip: [127, 0, 0, 1],
+    hf8_udp_port: crate::udp_telemetry::DEFAULT_NLR_HFS_PORT,
+    hf8_udp_intensity_pct: 100,
 });
 static CFG_GEN: AtomicU32 = AtomicU32::new(0);
 static SHARED_TELEM: TryCell<Telemetry> = TryCell::new(Telemetry {
@@ -209,6 +213,10 @@ static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_impact_pct: 100,
     ffb_invert: false,
     nitro_strength_pct: 100,
+    hf8_udp_enabled: false,
+    hf8_udp_ip: [127, 0, 0, 1],
+    hf8_udp_port: crate::udp_telemetry::DEFAULT_NLR_HFS_PORT,
+    hf8_udp_intensity_pct: 100,
 });
 static FALLBACK_FFB_ENG: TryCell<FfbEngine> = TryCell::new(FfbEngine::new());
 static FALLBACK_FFB_DEV: TryCell<Option<DirectInputFfb>> = TryCell::new(None);

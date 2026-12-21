@@ -428,8 +428,8 @@ pub struct Config {
     pub ffb_center_boost_pct: u16,
     /// Road-surface, curb & off-road suspension rumble (`0..=100%`, default `60`).
     pub ffb_rumble_pct: u8,
-    /// Collision & hard-landing delta-V impact jolts (`0..=100%`, default `80`).
-    pub ffb_impact_pct: u8,
+    /// Collision, crash & curb/sidewalk FFB jolt strength (`0..=200%`, default `100`).
+    pub ffb_impact_pct: u16,
     /// Invert FFB torque direction if a wheelbase reverses X-axis force polarity.
     pub ffb_invert: bool,
     /// v0.1.5-beta.2: Nitro / Boost forward acceleration strength (`25..=200%`, default `100`).
@@ -467,7 +467,7 @@ impl Default for Config {
             ffb_centering_pct: 80,
             ffb_center_boost_pct: 0,
             ffb_rumble_pct: 60,
-            ffb_impact_pct: 80,
+            ffb_impact_pct: 100,
             ffb_invert: false,
             nitro_strength_pct: 100,
         }
@@ -662,8 +662,12 @@ impl Config {
         if let Some(v) = get("wheel.ffb_rumble").or_else(|| get("ffb_rumble_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
             self.ffb_rumble_pct = v.min(100);
         }
-        if let Some(v) = get("wheel.ffb_impact").or_else(|| get("ffb_impact_pct")).and_then(|s| s.trim().parse::<u8>().ok()) {
-            self.ffb_impact_pct = v.min(100);
+        if let Some(v) = get("wheel.ffb_impact")
+            .or_else(|| get("ffb_impact_pct"))
+            .or_else(|| get("impact_curb_ffb_pct"))
+            .and_then(|s| s.trim().parse::<u16>().ok())
+        {
+            self.ffb_impact_pct = v.min(200);
         }
         if let Some(v) = get("wheel.ffb_invert").or_else(|| get("ffb_invert")).and_then(parse_bool) {
             self.ffb_invert = v;
@@ -1725,7 +1729,7 @@ mod tests {
         assert_eq!(cfg.ffb_centering_pct, 80);
         assert_eq!(cfg.ffb_center_boost_pct, 0);
         assert_eq!(cfg.ffb_rumble_pct, 60);
-        assert_eq!(cfg.ffb_impact_pct, 80);
+        assert_eq!(cfg.ffb_impact_pct, 100);
         assert!(!cfg.ffb_invert);
 
         cfg.ffb_enabled = false;
@@ -1733,7 +1737,7 @@ mod tests {
         cfg.ffb_centering_pct = 90;
         cfg.ffb_center_boost_pct = 120;
         cfg.ffb_rumble_pct = 35;
-        cfg.ffb_impact_pct = 100;
+        cfg.ffb_impact_pct = 180;
         cfg.ffb_invert = true;
 
         let kv = cfg.to_kv();
@@ -1757,7 +1761,7 @@ mod tests {
         assert_eq!(reloaded.ffb_centering_pct, 40);
         assert_eq!(reloaded.ffb_center_boost_pct, 200);
         assert_eq!(reloaded.ffb_rumble_pct, 20);
-        assert_eq!(reloaded.ffb_impact_pct, 100);
+        assert_eq!(reloaded.ffb_impact_pct, 200);
         assert!(!reloaded.ffb_invert);
     }
 

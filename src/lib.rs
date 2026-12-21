@@ -26,7 +26,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.6";
+const MOD_VERSION: &str = "0.1.7-beta.1";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 
@@ -118,6 +118,17 @@ mod veh_lights_native {
     const RVA_SET_VEHICLE_LIGHTS: usize = 0x04A9_3C10;           // (handle, i32 mode: 1=OFF, 2=ON)
     const RVA_SET_VEHICLE_FULLBEAM: usize = 0x04A9_3480;         // (handle, bool on)
     const RVA_SET_VEHICLE_INDICATOR_LIGHTS: usize = 0x04A9_38A0; // (handle, i32 side: 1=Left, 0=Right, bool on)
+    const RVA_HAS_ENTITY_COLLIDED_WITH_ANYTHING: usize = 0x03C0_D360; // (handle) -> bool
+
+    pub fn has_collided(h: Handle) -> bool {
+        let base = viper::hooks::game_base();
+        if base == 0 || h.is_none() {
+            return false;
+        }
+        let mut a = Args::new();
+        a.handle(h);
+        unsafe { command::invoke(base + RVA_HAS_ENTITY_COLLIDED_WITH_ANYTHING, &a, 1) }.bool()
+    }
 
     pub fn apply_headlights(h: Handle, lights_mode: i32, fullbeam: bool) {
         let base = viper::hooks::game_base();
@@ -156,6 +167,9 @@ mod veh_lights_native {
     use viper_rt::command::Handle;
     pub fn apply_headlights(_h: Handle, _lights_mode: i32, _fullbeam: bool) {}
     pub fn apply_indicators(_h: Handle, _left_on: bool, _right_on: bool) {}
+    pub fn has_collided(_h: Handle) -> bool {
+        false
+    }
 }
 
 /// Race-safe 60 Hz progressive Nitro / Boost tank & acceleration state machine.
@@ -606,7 +620,17 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                 }
             }
 
-            if let (Ok(vel), Ok([_, fwd, up])) = (veh.velocity(), veh.basis()) {
+            let collided = veh
+                .entity()
+                .handle()
+                .ok()
+                .map(veh_lights_native::has_collided)
+                .unwrap_or(false);
+            if let (Ok(vel), Ok([right, fwd, up])) = (veh.velocity(), veh.basis()) {
+                // 60 Hz FFB telemetry sampling (velocity deltas, roll/pitch curb jerk & collision flag).
+                let vtype = st.active_vtype;
+                publish_vehicle_telemetry(&mut st, veh_addr, vtype, vel, [right, fwd, up], collided);
+
                 let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
                 let grounded = up.z >= 0.45 && vel.z.abs() <= 4.0;
                 let dv = st.nitro.step(nitro_pressed, grounded, fwd_speed, nitro_strength_pct, dt_s);
@@ -630,6 +654,72 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
         }
     }
     let _ = st.nitro.step(false, false, 0.0, nitro_strength_pct, dt_s);
+}
+
+fn publish_vehicle_telemetry(
+    st: &mut WheelState,
+    veh_addr: usize,
+    vtype: u8,
+    vel: viper::Vec3,
+    basis: [viper::Vec3; 3],
+    collided: bool,
+) -> f32 {
+    let [right, fwd, up] = basis;
+    let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
+    let lat_speed = vel.x * right.x + vel.y * right.y + vel.z * right.z;
+    let vert_speed = vel.z;
+    let s2 = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
+    let speed_ms = if s2 > 0.0 {
+        let mut x = f32::from_bits((s2.to_bits() >> 1) + 0x1fc0_0000);
+        for _ in 0..4 {
+            x = 0.5 * (x + s2 / x);
+        }
+        x
+    } else {
+        0.0
+    };
+    let same_veh = st.prev_veh_addr == veh_addr && veh_addr != 0;
+    let (dv_fwd, dv_lat, dv_vert, d_roll, d_pitch) = if same_veh {
+        let dux = up.x - st.prev_up[0];
+        let duy = up.y - st.prev_up[1];
+        let duz = up.z - st.prev_up[2];
+        let d_roll = dux * right.x + duy * right.y + duz * right.z;
+        let d_pitch = dux * fwd.x + duy * fwd.y + duz * fwd.z;
+        (
+            fwd_speed - st.prev_fwd,
+            lat_speed - st.prev_lat,
+            vert_speed - st.prev_vert,
+            d_roll,
+            d_pitch,
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    };
+    st.prev_veh_addr = veh_addr;
+    st.active_vtype = vtype;
+    st.prev_fwd = fwd_speed;
+    st.prev_lat = lat_speed;
+    st.prev_vert = vert_speed;
+    st.prev_up = [up.x, up.y, up.z];
+    st.telem_seq = st.telem_seq.wrapping_add(1);
+    let telem = ffb::Telemetry {
+        driving: true,
+        is_boat: matches!(vtype, 2 | 13),
+        speed_ms,
+        fwd_speed_ms: fwd_speed,
+        lat_speed_ms: lat_speed,
+        vert_speed_ms: vert_speed,
+        dv_fwd,
+        dv_lat,
+        dv_vert,
+        d_roll,
+        d_pitch,
+        collided,
+        airborne: vert_speed.abs() > 3.5 || up.z < 0.35,
+        seq: st.telem_seq,
+    };
+    worker::set_telemetry(telem);
+    fwd_speed
 }
 
 fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
@@ -657,12 +747,7 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     // Active ONLY when the player is driving (driver seat) a land vehicle or boat (NOT aircraft!).
     let mut active_driving = false;
     let mut fwd_speed = 0.0f32;
-    let mut lat_speed = 0.0f32;
-    let mut vert_speed = 0.0f32;
-    let mut speed_ms = 0.0f32;
     let mut active_vtype = 0u8;
-    let mut active_veh_addr = 0usize;
-    let mut up_z = 1.0f32;
     if let Ok(player) = g.player() {
         if let Ok(Some(veh)) = player.vehicle() {
             let is_driver = veh
@@ -677,22 +762,21 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                 if inject::is_driving_vehicle_type(vtype) {
                     active_driving = true;
                     active_vtype = vtype;
-                    active_veh_addr = addr;
-                    if let (Ok(vel), Ok([right, fwd, up])) = (veh.velocity(), veh.basis()) {
-                        fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
-                        lat_speed = vel.x * right.x + vel.y * right.y + vel.z * right.z;
-                        vert_speed = vel.z;
-                        up_z = up.z;
-                        let s2 = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z;
-                        speed_ms = if s2 > 0.0 {
-                            let mut x = f32::from_bits((s2.to_bits() >> 1) + 0x1fc0_0000);
-                            for _ in 0..4 {
-                                x = 0.5 * (x + s2 / x);
-                            }
-                            x
-                        } else {
-                            0.0
-                        };
+                    let mut st = state.borrow_mut();
+                    st.active_vtype = vtype;
+                    // Seed telemetry immediately on vehicle entry; 60 Hz `mt_bridge_tick` drives live updates.
+                    if st.prev_veh_addr != addr {
+                        if let (Ok(vel), Ok(basis)) = (veh.velocity(), veh.basis()) {
+                            let collided = veh
+                                .entity()
+                                .handle()
+                                .ok()
+                                .map(veh_lights_native::has_collided)
+                                .unwrap_or(false);
+                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided);
+                        }
+                    } else {
+                        fwd_speed = st.prev_fwd;
                     }
                 }
             }
@@ -702,34 +786,6 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
     if active_driving {
         inject::resolve_all_states();
         let (axes_ok, pad_ok) = inject::installed();
-        let telem = {
-            let mut st = state.borrow_mut();
-            let same_veh = st.prev_veh_addr == active_veh_addr && active_veh_addr != 0;
-            let (dv_fwd, dv_lat, dv_vert) = if same_veh {
-                (fwd_speed - st.prev_fwd, lat_speed - st.prev_lat, vert_speed - st.prev_vert)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            st.prev_veh_addr = active_veh_addr;
-            st.prev_fwd = fwd_speed;
-            st.prev_lat = lat_speed;
-            st.prev_vert = vert_speed;
-            st.telem_seq = st.telem_seq.wrapping_add(1);
-            ffb::Telemetry {
-                driving: true,
-                is_boat: matches!(active_vtype, 2 | 13),
-                speed_ms,
-                fwd_speed_ms: fwd_speed,
-                lat_speed_ms: lat_speed,
-                vert_speed_ms: vert_speed,
-                dv_fwd,
-                dv_lat,
-                dv_vert,
-                airborne: vert_speed.abs() > 3.5 || up_z < 0.35,
-                seq: st.telem_seq,
-            }
-        };
-        worker::set_telemetry(telem);
         inject::set_active(axes_ok, pad_ok);
         if !WAS_DRIVING.swap(true, Ordering::Relaxed) {
             DRIVE_LOG_COUNT.store(0, Ordering::Relaxed);

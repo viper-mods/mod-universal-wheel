@@ -37,9 +37,11 @@ pub struct WheelState {
     pub last_refresh_ms: u64,
     pub hooks_note: String,
     pub prev_veh_addr: usize,
+    pub active_vtype: u8,
     pub prev_fwd: f32,
     pub prev_lat: f32,
     pub prev_vert: f32,
+    pub prev_up: [f32; 3],
     pub telem_seq: u32,
 }
 
@@ -54,9 +56,11 @@ impl WheelState {
             last_refresh_ms: 0,
             hooks_note: String::from("standby"),
             prev_veh_addr: 0,
+            active_vtype: 0,
             prev_fwd: 0.0,
             prev_lat: 0.0,
             prev_vert: 0.0,
+            prev_up: [0.0, 0.0, 1.0],
             telem_seq: 0,
         }
     }
@@ -273,6 +277,9 @@ impl WheelMenu {
             Row::action("Nitro / Boost Strength")
                 .detail(format!("{}%", cfg.nitro_strength_pct))
                 .description("Enter: cycle 25%..200% smooth forward Nitro boost acceleration (100% default)"),
+            Row::action("Impact / Curb FFB")
+                .detail(format!("{}%", cfg.ffb_impact_pct))
+                .description("Enter: cycle 0%..200% crash, collision & sidewalk/curb FFB jolt strength (100% default)"),
             Row::action("Re-Calibrate Resting Centers")
                 .description("Take feet off pedals, center wheel & press Enter to capture neutral resting values"),
         ]
@@ -297,9 +304,9 @@ impl WheelMenu {
             Row::action("Road / Off-Road Rumble")
                 .detail(format!("{}%", cfg.ffb_rumble_pct))
                 .description("Enter: cycle 0%..100% road surface texture, curb & off-road suspension vibration"),
-            Row::action("Collision Impacts")
+            Row::action("Impact / Curb FFB")
                 .detail(format!("{}%", cfg.ffb_impact_pct))
-                .description("Enter: cycle 0%..100% crash & hard-landing transient steering wheel jolts"),
+                .description("Enter: cycle 0%..200% crash, collision & sidewalk/curb FFB jolt strength (100% default)"),
             Row::toggle("Invert FFB Direction", cfg.ffb_invert)
                 .description("Flip FFB torque polarity if your wheel pulls away from center instead of centering"),
             Row::action("Test FFB Pulse")
@@ -744,6 +751,13 @@ impl MenuHandler for WheelMenu {
                                 };
                             }
                             19 => {
+                                st.cfg.ffb_impact_pct = if st.cfg.ffb_impact_pct >= 200 {
+                                    0
+                                } else {
+                                    (st.cfg.ffb_impact_pct + 20).min(200)
+                                };
+                            }
+                            20 => {
                                 let devs = worker::latest_devices();
                                 let n = st.cfg.recalibrate_resting_centers(&devs);
                                 for line in st.cfg.diagnostic_lines() {
@@ -791,7 +805,7 @@ impl MenuHandler for WheelMenu {
                                 should_save = true;
                             }
                             6 => {
-                                st.cfg.ffb_impact_pct = step10(st.cfg.ffb_impact_pct);
+                                st.cfg.ffb_impact_pct = step20_boost(st.cfg.ffb_impact_pct);
                                 should_save = true;
                             }
                             8 => {

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.7-beta.1
+
+- **New: Refined Collision, Crash & Sidewalk/Curb FFB Jolts (`Impact / Curb FFB` `0%`–`200%`)**:
+  - Upgraded FFB vehicle telemetry sampling from 12.5 Hz (80 ms) to **60 Hz (16 ms)** and integrated GTA VI 1.0.2.1's native `ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING` plus frame-to-frame vehicle-local velocity deltas (`dv_fwd`, `dv_lat`, `dv_vert`) and roll/pitch basis jerk.
+  - **Directional Crash / Collision Impulse (60–140 ms)**: side impacts kick the wheel in the impact direction, head-on crashes deliver a crisp damped jolt, and light barrier/traffic contacts trigger cleanly without false-triggering on hard braking.
+  - **Sidewalk / Curb / Off-Road Bump Jolt (40–80 ms)**: climbing curbs or hitting bumps triggers a quick, speed-scaled directional jolt (using roll jerk to distinguish left vs. right curb strikes) with zero standstill jitter.
+  - Upgraded **Impact / Curb FFB** (`ffb_impact_pct`) to `0%`–`200%` (default `100%`) in both **Tuning & Calibration**, **Force Feedback (FFB)**, and `viper_universal_wheel.ui.html`, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`.
+
 ## v0.1.6
 
 - **New: Configurable Pedal Linearity Curves (`50%`–`250%`, default `100%`)**:

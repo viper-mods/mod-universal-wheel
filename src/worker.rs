@@ -73,7 +73,7 @@ static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_centering_pct: 80,
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
-    ffb_impact_pct: 80,
+    ffb_impact_pct: 100,
     ffb_invert: false,
     nitro_strength_pct: 100,
 });
@@ -88,6 +88,9 @@ static SHARED_TELEM: TryCell<Telemetry> = TryCell::new(Telemetry {
     dv_fwd: 0.0,
     dv_lat: 0.0,
     dv_vert: 0.0,
+    d_roll: 0.0,
+    d_pitch: 0.0,
+    collided: false,
     airborne: false,
     seq: 0,
 });
@@ -203,7 +206,7 @@ static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_centering_pct: 80,
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
-    ffb_impact_pct: 80,
+    ffb_impact_pct: 100,
     ffb_invert: false,
     nitro_strength_pct: 100,
 });

@@ -51,6 +51,12 @@ pub struct Telemetry {
     pub dv_lat: f32,
     /// Change in vertical velocity since previous telemetry sample (m/s).
     pub dv_vert: f32,
+    /// Frame-to-frame vehicle roll tilt delta `(up - prev_up) · right` (curb/sidewalk climb cue).
+    pub d_roll: f32,
+    /// Frame-to-frame vehicle pitch tilt delta `(up - prev_up) · fwd` (bump/curb nose kick cue).
+    pub d_pitch: f32,
+    /// True when RAGE `ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING` reports contact this tick.
+    pub collided: bool,
     /// True when vehicle appears airborne / unloaded off ground.
     pub airborne: bool,
     /// Monotonic counter incremented on each fresh game-thread telemetry sample.
@@ -65,7 +71,7 @@ pub struct FfbSettings {
     pub centering_pct: u8,
     pub center_boost_pct: u16,
     pub rumble_pct: u8,
-    pub impact_pct: u8,
+    pub impact_pct: u16,
     pub invert: bool,
 }
 
@@ -77,7 +83,7 @@ impl FfbSettings {
             centering_pct: cfg.ffb_centering_pct.min(100),
             center_boost_pct: cfg.ffb_center_boost_pct.min(200),
             rumble_pct: cfg.ffb_rumble_pct.min(100),
-            impact_pct: cfg.ffb_impact_pct.min(100),
+            impact_pct: cfg.ffb_impact_pct.min(200),
             invert: cfg.ffb_invert,
         }
     }
@@ -107,7 +113,12 @@ pub struct FfbEngine {
     impact_amp: f32,
     impact_sign: f32,
     impact_elapsed_s: f32,
+    impact_decay_rate: f32,
     impact_alt: bool,
+    curb_amp: f32,
+    curb_sign: f32,
+    curb_elapsed_s: f32,
+    curb_alt: bool,
     last_telem_seq: u32,
     smoothed_force: f32,
     test_pulse_remaining_s: f32,
@@ -130,7 +141,12 @@ impl FfbEngine {
             impact_amp: 0.0,
             impact_sign: 1.0,
             impact_elapsed_s: 10.0,
+            impact_decay_rate: 12.0,
             impact_alt: false,
+            curb_amp: 0.0,
+            curb_sign: 1.0,
+            curb_elapsed_s: 10.0,
+            curb_alt: false,
             last_telem_seq: 0,
             smoothed_force: 0.0,
             test_pulse_remaining_s: 0.0,
@@ -143,6 +159,8 @@ impl FfbEngine {
         self.rumble_env = 0.0;
         self.impact_amp = 0.0;
         self.impact_elapsed_s = 10.0;
+        self.curb_amp = 0.0;
+        self.curb_elapsed_s = 10.0;
         self.smoothed_force = 0.0;
     }
 
@@ -212,37 +230,84 @@ impl FfbEngine {
         let lat = if telem.lat_speed_ms.is_finite() { telem.lat_speed_ms } else { 0.0 };
         let vert = if telem.vert_speed_ms.is_finite() { telem.vert_speed_ms } else { 0.0 };
 
-        // Process fresh game-thread telemetry for impact detection & suspension rumble envelope.
+        // Process fresh game-thread telemetry for impact detection, curb/sidewalk jolts & rumble.
         if telem.seq != self.last_telem_seq {
             self.last_telem_seq = telem.seq;
             let dv_f = if telem.dv_fwd.is_finite() { telem.dv_fwd } else { 0.0 };
             let dv_l = if telem.dv_lat.is_finite() { telem.dv_lat } else { 0.0 };
             let dv_v = if telem.dv_vert.is_finite() { telem.dv_vert } else { 0.0 };
+            let d_roll = if telem.d_roll.is_finite() { telem.d_roll } else { 0.0 };
+            let d_pitch = if telem.d_pitch.is_finite() { telem.d_pitch } else { 0.0 };
 
             let horiz_dv = sqrt_f32(dv_f * dv_f + dv_l * dv_l);
             let vert_dv = dv_v.abs();
+            let roll_jerk = d_roll.abs();
+            let pitch_jerk = d_pitch.abs();
 
-            // Suspension / curb / off-road bump activity (ignoring tiny noise).
-            let bump_energy = ((vert_dv - 0.30).max(0.0) * 0.55 + (vert.abs() - 0.6).max(0.0) * 0.14)
-                .clamp(0.0, 1.0);
-            self.rumble_env = self.rumble_env.max(bump_energy);
+            // Suspension / curb / off-road bump activity (ignoring tiny noise & standstill).
+            if speed > 1.2 {
+                let bump_energy = ((vert_dv - 0.25).max(0.0) * 0.65
+                    + (roll_jerk - 0.012).max(0.0) * 6.0
+                    + (vert.abs() - 0.55).max(0.0) * 0.14)
+                    .clamp(0.0, 1.0);
+                self.rumble_env = self.rumble_env.max(bump_energy);
+            }
 
-            // Real collision / hard landing impact detection.
-            let impact_sev = if horiz_dv > 3.5 {
-                ((horiz_dv - 3.5) / 14.0).clamp(0.0, 1.0)
-            } else if vert_dv > 4.2 {
-                ((vert_dv - 4.2) / 12.0).clamp(0.0, 0.85)
+            // 1. Collision / Crash Impulse (directional 60-140 ms decaying wheel kick).
+            //    Combines sudden horizontal/vertical velocity deltas with RAGE's
+            //    `HAS_ENTITY_COLLIDED_WITH_ANYTHING` flag (never false-triggers on standstill).
+            let dv_impact = if horiz_dv > 1.6 {
+                ((horiz_dv - 1.35) / 7.5).clamp(0.0, 1.0)
+            } else if vert_dv > 3.0 {
+                ((vert_dv - 2.8) / 8.5).clamp(0.0, 0.90)
             } else {
                 0.0
             };
-            if impact_sev > 0.02 && impact_sev >= self.impact_amp * 0.5 {
+            let contact_impact = if telem.collided
+                && (horiz_dv > 1.2 || (speed > 1.2 && (horiz_dv > 0.70 || vert_dv > 0.55 || speed > 3.0)))
+            {
+                (0.22 + ((horiz_dv.max(vert_dv) - 0.45).max(0.0) / 5.5)).clamp(0.22, 1.0)
+            } else {
+                0.0
+            };
+            let impact_sev = dv_impact.max(contact_impact);
+            if impact_sev > 0.02 && (impact_sev >= self.impact_amp * 0.45 || self.impact_elapsed_s > 0.06) {
                 self.impact_amp = impact_sev;
                 self.impact_elapsed_s = 0.0;
-                if dv_l.abs() > 1.2 {
+                // Faster decay (~70 ms) on light taps, heavier ring (~135 ms) on major crashes.
+                self.impact_decay_rate = 16.5 - 6.5 * impact_sev;
+                if dv_l.abs() > 0.35 {
                     self.impact_sign = if dv_l >= 0.0 { 1.0 } else { -1.0 };
+                } else if roll_jerk > 0.012 {
+                    self.impact_sign = if d_roll >= 0.0 { 1.0 } else { -1.0 };
                 } else {
                     self.impact_alt = !self.impact_alt;
                     self.impact_sign = if self.impact_alt { 1.0 } else { -1.0 };
+                }
+            }
+
+            // 2. Curb / Sidewalk / Off-Road Bump Jolt (crisp 40-80 ms speed-scaled pulse).
+            //    Strictly gated on `speed > 1.2 m/s` so standing still NEVER jitters!
+            if speed > 1.2 && !telem.airborne && !telem.is_boat {
+                let v_sev = ((vert_dv - 0.42) / 2.2).clamp(0.0, 1.0);
+                let r_sev = ((roll_jerk - 0.016) / 0.065).clamp(0.0, 0.85);
+                let p_sev = ((pitch_jerk - 0.022) / 0.085).clamp(0.0, 0.75);
+                let raw_curb = v_sev.max(r_sev).max(p_sev);
+                if raw_curb > 0.02 {
+                    let spd_scale = ((speed - 1.2) / 4.5).clamp(0.25, 1.0);
+                    let curb_sev = (raw_curb * spd_scale).clamp(0.0, 0.85);
+                    if curb_sev >= self.curb_amp * 0.45 || self.curb_elapsed_s > 0.045 {
+                        self.curb_amp = curb_sev;
+                        self.curb_elapsed_s = 0.0;
+                        if roll_jerk > 0.008 {
+                            self.curb_sign = if d_roll >= 0.0 { 1.0 } else { -1.0 };
+                        } else if dv_l.abs() > 0.25 {
+                            self.curb_sign = if dv_l >= 0.0 { 1.0 } else { -1.0 };
+                        } else {
+                            self.curb_alt = !self.curb_alt;
+                            self.curb_sign = if self.curb_alt { 1.0 } else { -1.0 };
+                        }
+                    }
                 }
             }
         }
@@ -250,7 +315,7 @@ impl FfbEngine {
         let center_gain = cfg.centering_pct as f32 / 100.0;
         let center_boost = (cfg.center_boost_pct as f32 / 100.0).clamp(0.0, 2.0);
         let rumble_gain = cfg.rumble_pct as f32 / 100.0;
-        let impact_gain = cfg.impact_pct as f32 / 100.0;
+        let impact_gain = (cfg.impact_pct as f32 / 100.0).clamp(0.0, 2.0);
         let air_scale = if telem.airborne { 0.08 } else { 1.0 };
         let boat_scale = if telem.is_boat { 0.55 } else { 1.0 };
 
@@ -328,23 +393,41 @@ impl FfbEngine {
             0.0
         };
 
-        // 5. Collision & Impact Jolt Impulse.
-        let impact = if self.impact_amp > 0.005 && impact_gain > 0.0 {
+        // 5. Collision & Curb / Sidewalk Impact Jolts (scaled by `Impact / Curb FFB` 0%..200%).
+        let crash_force = if self.impact_amp > 0.005 && impact_gain > 0.0 {
             let t = self.impact_elapsed_s;
             self.impact_elapsed_s += dt;
-            let decay = exp_neg_f32(t * 7.5);
-            if decay < 0.02 {
+            let decay = exp_neg_f32(t * self.impact_decay_rate);
+            if decay < 0.02 || t > 0.22 {
                 self.impact_amp = 0.0;
                 0.0
             } else {
-                // 10 Hz damped mechanical wheel kick starting right at peak (`cos(0) = 1.0`).
-                let osc = cos_f32(t * 10.0 * 2.0 * core::f32::consts::PI);
-                (self.impact_sign * self.impact_amp * decay * osc * 0.85 * impact_gain)
-                    .clamp(-0.85, 0.85)
+                // 11 Hz damped mechanical wheel kick starting right at peak (`cos(0) = 1.0`).
+                let osc = cos_f32(t * 11.0 * 2.0 * core::f32::consts::PI);
+                self.impact_sign * self.impact_amp * decay * osc * 0.78 * impact_gain
             }
         } else {
             0.0
         };
+        let curb_force = if self.curb_amp > 0.005 && impact_gain > 0.0 && speed > 1.0 {
+            let t = self.curb_elapsed_s;
+            self.curb_elapsed_s += dt;
+            let decay = exp_neg_f32(t * 28.0);
+            if decay < 0.03 || t > 0.12 {
+                self.curb_amp = 0.0;
+                0.0
+            } else {
+                // Crisp 40-80 ms 18 Hz sidewalk/curb tug pulse.
+                let osc = cos_f32(t * 18.0 * 2.0 * core::f32::consts::PI);
+                self.curb_sign * self.curb_amp * decay * osc * 0.46 * impact_gain
+            }
+        } else {
+            if speed <= 1.0 {
+                self.curb_amp = 0.0;
+            }
+            0.0
+        };
+        let impact = (crash_force + curb_force).clamp(-0.95, 0.95);
 
         // Smooth base torque gently (keeps DD feel silky) while keeping impacts & rumble crisp.
         let base = centering + counter_steer + damper;
@@ -1540,6 +1623,9 @@ mod tests {
             dv_fwd: 0.0,
             dv_lat: 0.0,
             dv_vert: 0.0,
+            d_roll: 0.0,
+            d_pitch: 0.0,
+            collided: false,
             airborne: false,
             seq,
         }
@@ -1677,6 +1763,9 @@ mod tests {
             dv_fwd: f32::NAN,
             dv_lat: f32::NAN,
             dv_vert: f32::NAN,
+            d_roll: f32::NAN,
+            d_pitch: f32::NAN,
+            collided: true,
             airborne: false,
             seq: 2,
         };
@@ -1754,5 +1843,83 @@ mod tests {
         cfg_zero.centering_pct = 0;
         let zero_out = eng_max.step(cfg_zero, &road_telem(15.0, 0.0, 2), 0.6, 0.016);
         assert_eq!(zero_out.centering, 0.0);
+    }
+
+    #[test]
+    fn crash_impulse_is_directional_decays_cleanly_and_scales_0_to_200_pct() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+
+        // Rightward lateral shock -> positive kick; leftward lateral shock -> negative kick.
+        let mut eng_r = FfbEngine::new();
+        let mut eng_l = FfbEngine::new();
+        let mut hit_r = road_telem(12.0, 0.0, 1);
+        hit_r.dv_fwd = -4.0;
+        hit_r.dv_lat = 3.5;
+        let mut hit_l = road_telem(12.0, 0.0, 1);
+        hit_l.dv_fwd = -4.0;
+        hit_l.dv_lat = -3.5;
+
+        let out_r = eng_r.step(cfg, &hit_r, 0.0, 0.016);
+        let out_l = eng_l.step(cfg, &hit_l, 0.0, 0.016);
+        assert!(out_r.impact > 0.25, "expected positive right-side kick: {:?}", out_r);
+        assert!(out_l.impact < -0.25, "expected negative left-side kick: {:?}", out_l);
+        assert!((out_r.impact + out_l.impact).abs() < 0.01);
+
+        // 0% Impact / Curb FFB disables jolts; 200% amplifies and stays clamped within DI bounds.
+        let mut eng_0 = FfbEngine::new();
+        let mut cfg_0 = cfg;
+        cfg_0.impact_pct = 0;
+        assert_eq!(eng_0.step(cfg_0, &hit_r, 0.0, 0.016).impact, 0.0);
+
+        let mut eng_200 = FfbEngine::new();
+        let mut cfg_200 = cfg;
+        cfg_200.impact_pct = 200;
+        let out_200 = eng_200.step(cfg_200, &hit_r, 0.0, 0.016);
+        assert!(out_200.impact > out_r.impact, "200% should amplify impact: {} vs {}", out_200.impact, out_r.impact);
+        assert!(out_200.impact.abs() <= 0.9501);
+        assert!(out_200.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // RAGE `collided` flag catches grazing side-swipe even with moderate dv.
+        let mut eng_c = FfbEngine::new();
+        let mut graze = road_telem(10.0, 0.0, 1);
+        graze.collided = true;
+        graze.dv_lat = 0.9;
+        let out_c = eng_c.step(cfg, &graze, 0.0, 0.016);
+        assert!(out_c.impact > 0.15, "collided flag should trigger tactile jolt: {:?}", out_c);
+    }
+
+    #[test]
+    fn curb_sidewalk_bump_triggers_when_moving_and_is_silent_at_standstill() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 100;
+
+        // Standstill safety: vertical jitter or collided=true with zero speed/dv NEVER jolts.
+        let mut eng_still = FfbEngine::new();
+        let mut still = road_telem(0.0, 0.0, 1);
+        still.dv_vert = 1.4;
+        still.d_roll = 0.04;
+        still.collided = true;
+        let out_still = eng_still.step(cfg, &still, 0.0, 0.016);
+        assert_eq!(out_still.impact, 0.0, "standstill must never jitter on curb/bump noise: {:?}", out_still);
+
+        // Climbing a sidewalk curb at 10 m/s (`dv_vert = 1.3 m/s`, right wheel up -> `d_roll < 0`).
+        let mut eng = FfbEngine::new();
+        let mut curb = road_telem(10.0, 0.0, 1);
+        curb.dv_vert = 1.3;
+        curb.d_roll = -0.03;
+        let hit = eng.step(cfg, &curb, 0.0, 0.016);
+        assert!(hit.impact < -0.10, "expected crisp negative curb jolt: {:?}", hit);
+        assert!(hit.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // Crisp 40-80 ms curb pulse decays cleanly within ~120 ms.
+        let mut last = hit;
+        for i in 2..=10 {
+            last = eng.step(cfg, &road_telem(10.0, 0.0, i), 0.0, 0.016);
+        }
+        assert!(last.impact.abs() < 0.03, "curb bump jolt should decay crisply: {:?}", last);
     }
 }

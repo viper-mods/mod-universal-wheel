@@ -117,7 +117,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.6</span></h1>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.7-beta.1</span></h1>
       <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
@@ -354,12 +354,12 @@
       </div>
       <div class="row">
         <div class="row-info">
-          <strong>Collision Impacts</strong>
-          <span>Sharp transient jolt impulses on crashes, curb hits, and hard landings.</span>
+          <strong>Impact / Curb FFB</strong>
+          <span>Directional collision jolts, sidewalk/curb bump kicks &amp; hard-landing shocks (0%–200%, 100% default).</span>
         </div>
         <div class="ctrl">
-          <input type="range" id="ffb_impact_pct" min="0" max="100" step="5" value="80" />
-          <span class="val-pill" id="val_ffb_impact_pct">80%</span>
+          <input type="range" id="ffb_impact_pct" min="0" max="200" step="5" value="100" />
+          <span class="val-pill" id="val_ffb_impact_pct">100%</span>
         </div>
       </div>
       <div class="row">
@@ -438,7 +438,7 @@
     ffb_centering_pct: 80,
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
-    ffb_impact_pct: 80,
+    ffb_impact_pct: 100,
     ffb_invert: false,
     nitro_strength_pct: 100,
     axis_steer: "",

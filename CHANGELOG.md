@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.7-beta.1
+## v0.1.7
 
 - **New: Refined Collision, Crash & Sidewalk/Curb FFB Jolts (`Impact / Curb FFB` `0%`–`200%`)**:
   - Upgraded FFB vehicle telemetry sampling from 12.5 Hz (80 ms) to **60 Hz (16 ms)** and integrated GTA VI 1.0.2.1's native `ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING` plus frame-to-frame vehicle-local velocity deltas (`dv_fwd`, `dv_lat`, `dv_vert`) and roll/pitch basis jerk.

@@ -122,6 +122,66 @@ static THREAD_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static POLL_COUNT: AtomicU32 = AtomicU32::new(0);
 static PREV_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static PENDING_BTN_EDGES: AtomicU32 = AtomicU32::new(0);
+static CLUTCH_FILTER: TryCell<ClutchMedianFilter> = TryCell::new(ClutchMedianFilter::new());
+
+/// Pure 3-sample sliding median filter on the analog clutch axis (250 Hz USB polling loop).
+///
+/// Rejects single-report electrical / Hall-sensor / potentiometer spikes on pedal release or
+/// cruise with at most 1 USB poll (4 ms) latency, while preserving smooth analog ramps.
+#[derive(Clone, Copy, Debug)]
+pub struct ClutchMedianFilter {
+    buf: [f32; 3],
+    idx: usize,
+    primed: bool,
+}
+
+impl ClutchMedianFilter {
+    pub const fn new() -> Self {
+        Self { buf: [0.0; 3], idx: 0, primed: false }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf = [0.0; 3];
+        self.idx = 0;
+        self.primed = false;
+    }
+
+    pub fn filter(&mut self, raw: Option<f32>) -> Option<f32> {
+        let Some(v) = raw else {
+            self.reset();
+            return None;
+        };
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        if !self.primed {
+            self.buf = [v, v, v];
+            self.idx = 0;
+            self.primed = true;
+            return Some(v);
+        }
+        self.buf[self.idx] = v;
+        self.idx = (self.idx + 1) % 3;
+        Some(median3(self.buf[0], self.buf[1], self.buf[2]))
+    }
+}
+
+#[inline]
+fn median3(a: f32, b: f32, c: f32) -> f32 {
+    if a <= b {
+        if b <= c {
+            b
+        } else if a <= c {
+            c
+        } else {
+            a
+        }
+    } else if a <= c {
+        a
+    } else if b <= c {
+        c
+    } else {
+        b
+    }
+}
 
 #[cfg(feature = "test-hook")]
 static SYNTH_DEVS: TryCell<Vec<InputDevice>> = TryCell::new(Vec::new());
@@ -299,7 +359,10 @@ pub fn poll_once(local_cfg: &mut Config, last_gen: &mut u32) -> DrivingOutputs {
         m
     };
 
-    let out = mapping::compute(local_cfg, &merged);
+    let mut out = mapping::compute(local_cfg, &merged);
+    if let Some(filtered) = CLUTCH_FILTER.try_with(|f| f.filter(out.clutch)) {
+        out.clutch = filtered;
+    }
     SNAPSHOT.try_with(|slot| *slot = merged);
     LAST_OUT.try_with(|slot| *slot = out);
     POLL_COUNT.fetch_add(1, Relaxed);
@@ -448,3 +511,30 @@ mod imp {
 }
 
 pub use imp::{ensure_started, stop};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clutch_median_filter_rejects_single_report_release_spike_and_preserves_ramps() {
+        let mut f = ClutchMedianFilter::new();
+        // Prime at rest, press smoothly, release to 0.0.
+        assert_eq!(f.filter(Some(0.0)), Some(0.0));
+        assert_eq!(f.filter(Some(0.40)), Some(0.0));
+        assert_eq!(f.filter(Some(0.85)), Some(0.40));
+        assert_eq!(f.filter(Some(1.0)), Some(0.85));
+        assert_eq!(f.filter(Some(1.0)), Some(1.0));
+        // Release to 0.0 -> two 0.0 reports settle cleanly at 0.0.
+        assert_eq!(f.filter(Some(0.0)), Some(1.0));
+        assert_eq!(f.filter(Some(0.0)), Some(0.0));
+        assert_eq!(f.filter(Some(0.0)), Some(0.0));
+        // Single-report 0.85 electrical/Hall spike right after release is 100% rejected!
+        assert_eq!(f.filter(Some(0.85)), Some(0.0));
+        assert_eq!(f.filter(Some(0.0)), Some(0.0));
+        assert_eq!(f.filter(Some(0.0)), Some(0.0));
+        // Unbound / None resets cleanly.
+        assert_eq!(f.filter(None), None);
+        assert_eq!(f.filter(Some(0.60)), Some(0.60));
+    }
+}

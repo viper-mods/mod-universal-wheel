@@ -38,6 +38,15 @@ pub const H_RETRY_INTERVAL_MS: u64 = 40;
 /// Heartbeat resend interval (ms) while clutch pedal is held (> 0.0) so MT's 500 ms safety TTL
 /// never expires while holding the pedal steady at a stoplight.
 pub const CLUTCH_HEARTBEAT_MS: u64 = 80;
+/// Release-rebound suppression window (ms) after the clutch pedal returns to rest (`<= 0.02`)
+/// following a press (`>= CLUTCH_RELEASE_ARM_THRESHOLD`). Absorbs mechanical spring/end-stop
+/// rebounds (15-50 ms, e.g. Fanatec ClubSport degressive cam clutch amplified by low linearity).
+pub const CLUTCH_RELEASE_DEBOUNCE_MS: u64 = 65;
+/// Minimum clutch depression before releasing arms the release-rebound lockout.
+pub const CLUTCH_RELEASE_ARM_THRESHOLD: f32 = 0.25;
+/// Re-engagement threshold inside the release-rebound window: rebounds below this are clamped
+/// to `0.0`, while spikes at/above this require 2 consecutive ticks to confirm a deliberate press.
+pub const CLUTCH_REENGAGE_CONFIRM_THRESHOLD: f32 = 0.45;
 /// Probe cadence (ms) when checking whether `viper-manual-transmission` is running.
 const PROBE_INTERVAL_MS: u64 = 1_500;
 
@@ -93,6 +102,9 @@ pub struct MtBridgeState {
     pub prev_clutch_above_shift: bool,
     pub last_sent_clutch: f32,
     pub last_clutch_send_ms: u64,
+    pub clutch_armed_for_release: bool,
+    pub clutch_released_at_ms: u64,
+    pub clutch_reengage_streak: u8,
     pub logged_connect: bool,
     pub shift_log_count: u8,
 }
@@ -117,6 +129,9 @@ impl MtBridgeState {
             prev_clutch_above_shift: false,
             last_sent_clutch: 0.0,
             last_clutch_send_ms: 0,
+            clutch_armed_for_release: false,
+            clutch_released_at_ms: 0,
+            clutch_reengage_streak: 0,
             logged_connect: false,
             shift_log_count: 0,
         }
@@ -195,14 +210,27 @@ impl MtBridgeState {
             self.h_gate_engaged = true;
             self.last_h_send_ms = 0;
             self.prev_clutch_above_shift = false;
+            self.clutch_armed_for_release = false;
+            self.clutch_released_at_ms = 0;
+            self.clutch_reengage_streak = 0;
             return actions;
         }
 
         // 1. Compute analog clutch pedal first (we'll guarantee `SetClutch` is always emitted
         //    before any shift/gear action on this tick so MT never sees a stale clutch value).
-        let clutch_val = if has_clutch_bind {
+        //    Apply release-rebound hysteresis so mechanical spring/end-stop bounces right after
+        //    releasing the clutch pedal never re-input a brief clutch blip into Manual Transmission.
+        let raw_clutch = if has_clutch_bind {
             out.clutch.unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
+            0.0
+        };
+        let clutch_val = if has_clutch_bind {
+            self.filter_clutch_release(now_ms, raw_clutch)
+        } else {
+            self.clutch_armed_for_release = false;
+            self.clutch_released_at_ms = 0;
+            self.clutch_reengage_streak = 0;
             0.0
         };
         let mut clutch_emitted = false;
@@ -317,6 +345,47 @@ impl MtBridgeState {
         }
 
         actions
+    }
+
+    /// Pure release-rebound filter for the analog clutch pedal.
+    ///
+    /// After the pedal has been depressed (`>= CLUTCH_RELEASE_ARM_THRESHOLD`) and returns to rest
+    /// (`<= 0.02`), suppresses mechanical end-stop rebounds (`< CLUTCH_REENGAGE_CONFIRM_THRESHOLD`)
+    /// for `CLUTCH_RELEASE_DEBOUNCE_MS` (65 ms) and requires 2 consecutive ticks for any large
+    /// spike (`>= 0.45`) during that window — blocking 1-frame release glitches 100% while still
+    /// allowing deliberate rapid double-clutch presses.
+    pub fn filter_clutch_release(&mut self, now_ms: u64, raw: f32) -> f32 {
+        let v = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+        if self.clutch_released_at_ms != 0 {
+            let elapsed = now_ms.saturating_sub(self.clutch_released_at_ms);
+            if elapsed < CLUTCH_RELEASE_DEBOUNCE_MS {
+                if v >= CLUTCH_REENGAGE_CONFIRM_THRESHOLD {
+                    self.clutch_reengage_streak = self.clutch_reengage_streak.saturating_add(1);
+                    if self.clutch_reengage_streak >= 2 {
+                        self.clutch_released_at_ms = 0;
+                        self.clutch_reengage_streak = 0;
+                        self.clutch_armed_for_release = true;
+                        return v;
+                    }
+                    return 0.0;
+                }
+                self.clutch_reengage_streak = 0;
+                return 0.0;
+            }
+            self.clutch_released_at_ms = 0;
+            self.clutch_reengage_streak = 0;
+        }
+        if v >= CLUTCH_RELEASE_ARM_THRESHOLD {
+            self.clutch_armed_for_release = true;
+            v
+        } else if v <= 0.02 && self.clutch_armed_for_release {
+            self.clutch_armed_for_release = false;
+            self.clutch_released_at_ms = now_ms.max(1);
+            self.clutch_reengage_streak = 0;
+            0.0
+        } else {
+            v
+        }
     }
 
     /// Executes one full live bridge tick against `viper-manual-transmission`.
@@ -623,5 +692,33 @@ mod tests {
 
         let o_dn = mapping::compute(&cfg, &dev(alloc::vec![13]));
         assert_eq!(st.plan_step(1170, true, false, true, &o_dn, o_dn.buttons), alloc::vec![MtAction::ShiftDown]);
+    }
+
+    #[test]
+    fn clutch_release_suppresses_single_frame_spike_and_mechanical_rebound() {
+        let mut st = MtBridgeState::new();
+        let cl = |v: f32| DrivingOutputs { clutch: Some(v), ..DrivingOutputs::default() };
+
+        // Floor clutch to shift -> emits SetClutch(1.0).
+        assert_eq!(st.plan_step(1000, true, true, false, &cl(1.0), 0), alloc::vec![MtAction::SetClutch(1.0)]);
+        // Release pedal to 0.0 -> emits SetClutch(0.0) and arms 65 ms release-rebound lockout.
+        assert_eq!(st.plan_step(1050, true, true, false, &cl(0.0), 0), alloc::vec![MtAction::SetClutch(0.0)]);
+
+        // 16 ms later: massive 1-frame 0.85 release spike -> 100% blocked!
+        assert!(st.plan_step(1066, true, true, false, &cl(0.85), 0).is_empty());
+        assert!(st.plan_step(1082, true, true, false, &cl(0.0), 0).is_empty());
+
+        // Multi-tick mechanical spring-stop rebound (0.28 -> 0.22 -> 0.14) within 65 ms -> blocked!
+        assert!(st.plan_step(1090, true, true, false, &cl(0.28), 0).is_empty());
+        assert!(st.plan_step(1100, true, true, false, &cl(0.22), 0).is_empty());
+        assert!(st.plan_step(1110, true, true, false, &cl(0.14), 0).is_empty());
+
+        // After 65 ms window expires (1050 + 65 = 1115 ms), normal press engages immediately!
+        assert_eq!(st.plan_step(1120, true, true, false, &cl(0.60), 0), alloc::vec![MtAction::SetClutch(0.60)]);
+
+        // Release again, then perform a genuine deliberate rapid double-clutch (2 consecutive ticks >= 0.45):
+        assert_eq!(st.plan_step(1200, true, true, false, &cl(0.0), 0), alloc::vec![MtAction::SetClutch(0.0)]);
+        assert!(st.plan_step(1216, true, true, false, &cl(0.65), 0).is_empty()); // tick 1 held pending
+        assert_eq!(st.plan_step(1232, true, true, false, &cl(0.80), 0), alloc::vec![MtAction::SetClutch(0.80)]); // tick 2 confirmed!
     }
 }

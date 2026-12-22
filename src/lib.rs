@@ -27,7 +27,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.9-beta.1";
+const MOD_VERSION: &str = "0.1.9";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 

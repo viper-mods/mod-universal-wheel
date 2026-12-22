@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.9
+
+- **Fixed: Clutch-release micro-spike / mechanical pedal end-stop rebound (`worker.rs` + `mt_bridge.rs`)**:
+  - Added a 250 Hz 3-sample median spike filter on the analog clutch axis to suppress 1-sample electrical/potentiometer glitches on fast clutch release.
+  - Added a 65 ms release-rebound lockout in the Direct MT Bridge so mechanical pedal end-stop bounce after releasing the clutch never re-triggers slip or brief clutch disengagement.
+
 ## v0.1.8
 
 - **New: Opt-In Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry (Forza Horizon 5 "Data Out" 324-byte, 60 Hz)**:

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.10-beta.1
+
+- **New: Opt-In Full-Range Engine FFB (`ffb_engine_pct`, `0%`–`100%`, default `0%`)**:
+  - Synthesizes a subtle, realistic engine harmonic oscillation (fundamental + 2nd harmonic) on the DirectInput8 wheelbase whose frequency scales smoothly with live vehicle RPM from idle (~15 Hz) up to redline (~52 Hz), pairing naturally with HF8 Pro seat haptics.
+  - Gated strictly to in-vehicle + engine running via GTA VI 1.0.2.1's native `VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING` (outputs `0.0` when the engine is off or when not driving), and gently damped under high steering/counter-steer torque so it never fights self-aligning torque or drift counter-steer.
+  - Configurable as **Engine FFB** (`0%`–`100%`) in **Force Feedback (FFB)** in-game and **Engine FFB (Live RPM Vibration)** in `viper_universal_wheel.ui.html`, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`.
+
 ## v0.1.9
 
 - **Fixed: Clutch-release micro-spike / mechanical pedal end-stop rebound (`worker.rs` + `mt_bridge.rs`)**:

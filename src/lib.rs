@@ -27,7 +27,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.9";
+const MOD_VERSION: &str = "0.1.10-beta.1";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 
@@ -120,6 +120,7 @@ mod veh_lights_native {
     const RVA_SET_VEHICLE_FULLBEAM: usize = 0x04A9_3480;         // (handle, bool on)
     const RVA_SET_VEHICLE_INDICATOR_LIGHTS: usize = 0x04A9_38A0; // (handle, i32 side: 1=Left, 0=Right, bool on)
     const RVA_HAS_ENTITY_COLLIDED_WITH_ANYTHING: usize = 0x03C0_D360; // (handle) -> bool
+    const RVA_GET_IS_VEHICLE_ENGINE_RUNNING: usize = 0x04A8_39C0;     // (handle) -> bool
 
     pub fn has_collided(h: Handle) -> bool {
         let base = viper::hooks::game_base();
@@ -129,6 +130,16 @@ mod veh_lights_native {
         let mut a = Args::new();
         a.handle(h);
         unsafe { command::invoke(base + RVA_HAS_ENTITY_COLLIDED_WITH_ANYTHING, &a, 1) }.bool()
+    }
+
+    pub fn is_engine_running(h: Handle) -> bool {
+        let base = viper::hooks::game_base();
+        if base == 0 || h.is_none() {
+            return false;
+        }
+        let mut a = Args::new();
+        a.handle(h);
+        unsafe { command::invoke(base + RVA_GET_IS_VEHICLE_ENGINE_RUNNING, &a, 1) }.bool()
     }
 
     pub fn apply_headlights(h: Handle, lights_mode: i32, fullbeam: bool) {
@@ -170,6 +181,9 @@ mod veh_lights_native {
     pub fn apply_indicators(_h: Handle, _left_on: bool, _right_on: bool) {}
     pub fn has_collided(_h: Handle) -> bool {
         false
+    }
+    pub fn is_engine_running(_h: Handle) -> bool {
+        true
     }
 }
 
@@ -523,6 +537,7 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "ffb_center_boost_pct",
         "ffb_rumble_pct",
         "ffb_impact_pct",
+        "ffb_engine_pct",
         "ffb_rpm_vib_pct",
         "ffb_invert",
         "nitro_strength_pct",
@@ -654,12 +669,13 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                 }
             }
 
-            let collided = veh
-                .entity()
-                .handle()
-                .ok()
+            let veh_handle = veh.entity().handle().ok();
+            let collided = veh_handle
                 .map(veh_lights_native::has_collided)
                 .unwrap_or(false);
+            let engine_running = veh_handle
+                .map(veh_lights_native::is_engine_running)
+                .unwrap_or(true);
             if let (Ok(vel), Ok([right, fwd, up])) = (veh.velocity(), veh.basis()) {
                 // 60 Hz FFB telemetry sampling (velocity deltas, roll/pitch curb jerk, RPM & collision flag).
                 let vtype = st.active_vtype;
@@ -670,6 +686,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                     vel,
                     [right, fwd, up],
                     collided,
+                    engine_running,
                     out.throttle.unwrap_or(0.0),
                     out.clutch.unwrap_or(0.0),
                     out.active_h_gear(),
@@ -748,6 +765,7 @@ fn publish_vehicle_telemetry(
     vel: viper::Vec3,
     basis: [viper::Vec3; 3],
     collided: bool,
+    engine_running: bool,
     throttle: f32,
     clutch: f32,
     gear_hint: Option<i8>,
@@ -796,7 +814,7 @@ fn publish_vehicle_telemetry(
     st.prev_up = [up.x, up.y, up.z];
     st.prev_fwd_vec = [fwd.x, fwd.y, fwd.z];
     st.telem_seq = st.telem_seq.wrapping_add(1);
-    let (est_gear, rpm_norm) = udp_telemetry::estimate_rpm_norm(
+    let (est_gear, raw_rpm_norm) = udp_telemetry::estimate_rpm_norm(
         speed_ms,
         fwd_speed,
         throttle,
@@ -805,6 +823,7 @@ fn publish_vehicle_telemetry(
         st.est_gear,
     );
     st.est_gear = est_gear;
+    let rpm_norm = if engine_running { raw_rpm_norm } else { 0.0 };
     let telem = ffb::Telemetry {
         driving: true,
         is_boat: matches!(vtype, 2 | 13),
@@ -819,6 +838,7 @@ fn publish_vehicle_telemetry(
         d_pitch,
         collided,
         airborne: vert_speed.abs() > 3.5 || up.z < 0.35,
+        engine_running,
         rpm_norm,
         seq: st.telem_seq,
     };
@@ -871,13 +891,14 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                     // Seed telemetry immediately on vehicle entry; 60 Hz `mt_bridge_tick` drives live updates.
                     if st.prev_veh_addr != addr {
                         if let (Ok(vel), Ok(basis)) = (veh.velocity(), veh.basis()) {
-                            let collided = veh
-                                .entity()
-                                .handle()
-                                .ok()
+                            let veh_handle = veh.entity().handle().ok();
+                            let collided = veh_handle
                                 .map(veh_lights_native::has_collided)
                                 .unwrap_or(false);
-                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided, 0.0, 0.0, None).0.fwd_speed_ms;
+                            let engine_running = veh_handle
+                                .map(veh_lights_native::is_engine_running)
+                                .unwrap_or(true);
+                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided, engine_running, 0.0, 0.0, None).0.fwd_speed_ms;
                         }
                     } else {
                         fwd_speed = st.prev_fwd;
@@ -1190,6 +1211,7 @@ mod persist_tests {
         let mut cfg = Config::default();
         cfg.enabled = true;
         cfg.ffb_center_boost_pct = 120;
+        cfg.ffb_engine_pct = 45;
         cfg.nitro_strength_pct = 150;
         let kv = cfg.to_kv();
         let text = encode_backup_kv(&kv);

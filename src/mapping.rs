@@ -430,6 +430,8 @@ pub struct Config {
     pub ffb_rumble_pct: u8,
     /// Collision, crash & curb/sidewalk FFB jolt strength (`0..=200%`, default `100`).
     pub ffb_impact_pct: u16,
+    /// Opt-in full-range Engine RPM harmonic FFB vibration (`0..=100%`, default `0` = off).
+    pub ffb_engine_pct: u8,
     /// Opt-in High-RPM / redline wheel FFB vibration (`0..=100%`, default `0` = off).
     pub ffb_rpm_vib_pct: u8,
     /// Invert FFB torque direction if a wheelbase reverses X-axis force polarity.
@@ -478,6 +480,7 @@ impl Default for Config {
             ffb_center_boost_pct: 0,
             ffb_rumble_pct: 60,
             ffb_impact_pct: 100,
+            ffb_engine_pct: 0,
             ffb_rpm_vib_pct: 0,
             ffb_invert: false,
             nitro_strength_pct: 100,
@@ -562,6 +565,7 @@ impl Config {
         kv.push((String::from("wheel.ffb_center_boost"), format!("{}", self.ffb_center_boost_pct)));
         kv.push((String::from("wheel.ffb_rumble"), format!("{}", self.ffb_rumble_pct)));
         kv.push((String::from("wheel.ffb_impact"), format!("{}", self.ffb_impact_pct)));
+        kv.push((String::from("wheel.ffb_engine"), format!("{}", self.ffb_engine_pct)));
         kv.push((String::from("wheel.ffb_rpm_vib"), format!("{}", self.ffb_rpm_vib_pct)));
         kv.push((String::from("wheel.ffb_invert"), b(self.ffb_invert)));
         kv.push((String::from("wheel.nitro_strength"), format!("{}", self.nitro_strength_pct)));
@@ -688,6 +692,13 @@ impl Config {
             .and_then(|s| s.trim().parse::<u16>().ok())
         {
             self.ffb_impact_pct = v.min(200);
+        }
+        if let Some(v) = get("wheel.ffb_engine")
+            .or_else(|| get("ffb_engine_pct"))
+            .or_else(|| get("engine_ffb_pct"))
+            .and_then(|s| s.trim().parse::<u8>().ok())
+        {
+            self.ffb_engine_pct = v.min(100);
         }
         if let Some(v) = get("wheel.ffb_rpm_vib")
             .or_else(|| get("ffb_rpm_vib_pct"))
@@ -906,13 +917,14 @@ impl Config {
             self.mt_shift_preset.label(),
         ));
         lines.push(format!(
-            "  ffb: enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% rpm_vib={}% inv={} | nitro={}% | hf8_udp={} {}:{} ({}%)",
+            "  ffb: enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% eng={}% rpm_vib={}% inv={} | nitro={}% | hf8_udp={} {}:{} ({}%)",
             self.ffb_enabled,
             self.ffb_strength_pct,
             self.ffb_centering_pct,
             self.ffb_center_boost_pct,
             self.ffb_rumble_pct,
             self.ffb_impact_pct,
+            self.ffb_engine_pct,
             self.ffb_rpm_vib_pct,
             self.ffb_invert,
             self.nitro_strength_pct,

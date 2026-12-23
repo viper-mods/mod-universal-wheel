@@ -74,6 +74,7 @@ static SHARED_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
     ffb_impact_pct: 100,
+    ffb_engine_pct: 0,
     ffb_rpm_vib_pct: 0,
     ffb_invert: false,
     nitro_strength_pct: 100,
@@ -97,6 +98,7 @@ static SHARED_TELEM: TryCell<Telemetry> = TryCell::new(Telemetry {
     d_pitch: 0.0,
     collided: false,
     airborne: false,
+    engine_running: false,
     rpm_norm: 0.0,
     seq: 0,
 });
@@ -207,6 +209,8 @@ pub fn set_driving_state(active: bool, fwd_speed_ms: f32) {
             t.dv_lat = 0.0;
             t.dv_vert = 0.0;
             t.airborne = false;
+            t.engine_running = false;
+            t.rpm_norm = 0.0;
         });
     }
 }
@@ -273,6 +277,7 @@ static FALLBACK_CFG: TryCell<Config> = TryCell::new(Config {
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
     ffb_impact_pct: 100,
+    ffb_engine_pct: 0,
     ffb_rpm_vib_pct: 0,
     ffb_invert: false,
     nitro_strength_pct: 100,

@@ -59,7 +59,9 @@ pub struct Telemetry {
     pub collided: bool,
     /// True when vehicle appears airborne / unloaded off ground.
     pub airborne: bool,
-    /// Normalized engine RPM (`0.0..=1.0`, `1.0` = redline) for High-RPM FFB vibration.
+    /// True when the vehicle's engine is actively running (`VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING`).
+    pub engine_running: bool,
+    /// Normalized engine RPM (`0.0..=1.0`, `1.0` = redline) for Engine FFB & High-RPM vibration.
     pub rpm_norm: f32,
     /// Monotonic counter incremented on each fresh game-thread telemetry sample.
     pub seq: u32,
@@ -74,6 +76,7 @@ pub struct FfbSettings {
     pub center_boost_pct: u16,
     pub rumble_pct: u8,
     pub impact_pct: u16,
+    pub engine_pct: u8,
     pub rpm_vib_pct: u8,
     pub invert: bool,
 }
@@ -87,6 +90,7 @@ impl FfbSettings {
             center_boost_pct: cfg.ffb_center_boost_pct.min(200),
             rumble_pct: cfg.ffb_rumble_pct.min(100),
             impact_pct: cfg.ffb_impact_pct.min(200),
+            engine_pct: cfg.ffb_engine_pct.min(100),
             rpm_vib_pct: cfg.ffb_rpm_vib_pct.min(100),
             invert: cfg.ffb_invert,
         }
@@ -104,6 +108,7 @@ pub struct FfbOutput {
     pub damper: f32,
     pub rumble: f32,
     pub impact: f32,
+    pub engine_ffb: f32,
     pub rpm_vib: f32,
     /// True if effect should be running; false if effect should be zeroed & stopped.
     pub active: bool,
@@ -115,6 +120,7 @@ pub struct FfbEngine {
     wheel_vel: f32,
     rumble_phase: f32,
     rumble_env: f32,
+    engine_phase: f32,
     rpm_phase: f32,
     impact_amp: f32,
     impact_sign: f32,
@@ -144,6 +150,7 @@ impl FfbEngine {
             wheel_vel: 0.0,
             rumble_phase: 0.0,
             rumble_env: 0.0,
+            engine_phase: 0.0,
             rpm_phase: 0.0,
             impact_amp: 0.0,
             impact_sign: 1.0,
@@ -436,10 +443,32 @@ impl FfbEngine {
         };
         let impact = (crash_force + curb_force).clamp(-0.95, 0.95);
 
-        // 6. Opt-in High-RPM / Redline Engine Harmonic Vibration (silent when parked or <= 78% RPM).
-        let rpm_gain = (cfg.rpm_vib_pct as f32 / 100.0).clamp(0.0, 1.0);
+        // 6. Opt-in Full-Range Engine RPM Harmonic FFB (GTA V MT / sim-racing pattern).
+        //    Synthesizes a subtle fundamental + 2nd-harmonic firing oscillation whose frequency
+        //    scales smoothly from idle (~15 Hz) up to redline (~52 Hz), gated strictly to
+        //    in-vehicle + engine running, and gently damped under high steering torque so it
+        //    never fights self-aligning centering or drift counter-steer.
+        let engine_gain = (cfg.engine_pct as f32 / 100.0).clamp(0.0, 1.0);
         let rpm_n = if telem.rpm_norm.is_finite() { telem.rpm_norm.clamp(0.0, 1.0) } else { 0.0 };
-        let rpm_vib = if rpm_gain > 0.0 && speed > 1.0 && rpm_n > 0.78 {
+        let base_steering_torque = (centering + counter_steer).abs();
+        let engine_ffb = if engine_gain > 0.0 && telem.engine_running && rpm_n > 0.01 {
+            let rpm_span = ((rpm_n - 0.10) / 0.90).clamp(0.0, 1.0);
+            let freq_hz = 15.0 + rpm_span * 37.0; // ~15 Hz idle -> ~52 Hz redline
+            self.engine_phase += dt * freq_hz * 2.0 * core::f32::consts::PI;
+            if self.engine_phase > 628.3185 {
+                self.engine_phase -= 628.3185;
+            }
+            let wave = sin_f32(self.engine_phase) * 0.72 + sin_f32(self.engine_phase * 2.0) * 0.28;
+            let torque_duck = 1.0 - (base_steering_torque * 0.65).clamp(0.0, 0.55);
+            let amp = (0.28 + 0.72 * rpm_span) * 0.14 * engine_gain * torque_duck;
+            (wave * amp).clamp(-0.16, 0.16)
+        } else {
+            0.0
+        };
+
+        // 7. Opt-in High-RPM / Redline Engine Harmonic Vibration (silent when parked, engine off, or <= 78% RPM).
+        let rpm_gain = (cfg.rpm_vib_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let rpm_vib = if rpm_gain > 0.0 && telem.engine_running && speed > 1.0 && rpm_n > 0.78 {
             let over = ((rpm_n - 0.78) / 0.22).clamp(0.0, 1.0);
             let freq_hz = 32.0 + over * 20.0; // 32 Hz -> 52 Hz crisp redline buzz
             self.rpm_phase += dt * freq_hz * 2.0 * core::f32::consts::PI;
@@ -454,12 +483,12 @@ impl FfbEngine {
             0.0
         };
 
-        // Smooth base torque gently (keeps DD feel silky) while keeping impacts, rumble & RPM crisp.
+        // Smooth base torque gently (keeps DD feel silky) while keeping impacts, rumble & engine crisp.
         let base = centering + counter_steer + damper;
         let smooth_alpha = (dt * 35.0).clamp(0.12, 0.75);
         self.smoothed_force += (base - self.smoothed_force) * smooth_alpha;
 
-        let mut total = (self.smoothed_force + rumble + impact + rpm_vib) * master;
+        let mut total = (self.smoothed_force + rumble + impact + engine_ffb + rpm_vib) * master;
         if !total.is_finite() {
             total = 0.0;
         }
@@ -475,6 +504,7 @@ impl FfbEngine {
             damper,
             rumble,
             impact,
+            engine_ffb,
             rpm_vib,
             active: true,
         }
@@ -648,7 +678,7 @@ pub fn status_summary() -> String {
 /// Formats a diagnostic line for `Log Full Device & Axis Snapshot`.
 pub fn diagnostic_line(cfg: &Config) -> String {
     format!(
-        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% inv={} mag={} updates={}",
+        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% eng={}% rpm={}% inv={} mag={} updates={}",
         status_text(),
         cfg.ffb_enabled,
         cfg.ffb_strength_pct,
@@ -656,6 +686,8 @@ pub fn diagnostic_line(cfg: &Config) -> String {
         cfg.ffb_center_boost_pct,
         cfg.ffb_rumble_pct,
         cfg.ffb_impact_pct,
+        cfg.ffb_engine_pct,
+        cfg.ffb_rpm_vib_pct,
         cfg.ffb_invert,
         LAST_MAG.load(Relaxed),
         UPDATE_COUNT.load(Relaxed),
@@ -1634,6 +1666,7 @@ mod tests {
             center_boost_pct: 0,
             rumble_pct: 100,
             impact_pct: 100,
+            engine_pct: 0,
             rpm_vib_pct: 0,
             invert: false,
         }
@@ -1654,6 +1687,7 @@ mod tests {
             d_pitch: 0.0,
             collided: false,
             airborne: false,
+            engine_running: true,
             rpm_norm: 0.0,
             seq,
         }
@@ -1795,6 +1829,7 @@ mod tests {
             d_pitch: f32::NAN,
             collided: true,
             airborne: false,
+            engine_running: true,
             rpm_norm: f32::NAN,
             seq: 2,
         };
@@ -1989,5 +2024,78 @@ mod tests {
             assert!(out.magnitude.abs() <= DI_FFNOMINALMAX);
         }
         assert!(peak > 0.08, "expected tactile high-RPM buzz near redline: peak={peak}");
+    }
+
+    #[test]
+    fn engine_ffb_scales_frequency_and_amplitude_with_rpm_and_zeros_when_engine_off() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+        cfg.engine_pct = 100;
+
+        // 1. Engine off -> strictly 0.0 even with non-zero rpm_norm and 100% engine_pct.
+        let mut eng_off = FfbEngine::new();
+        let mut off_t = road_telem(12.0, 0.0, 1);
+        off_t.engine_running = false;
+        off_t.rpm_norm = 0.75;
+        let out_off = eng_off.step(cfg, &off_t, 0.0, 0.004);
+        assert_eq!(out_off.engine_ffb, 0.0, "engine_ffb must be 0.0 when engine is off");
+
+        // 2. Engine FFB gain = 0% -> strictly 0.0.
+        let mut cfg_zero = cfg;
+        cfg_zero.engine_pct = 0;
+        let mut running_t = road_telem(0.0, 0.0, 2);
+        running_t.rpm_norm = 0.50;
+        assert_eq!(eng_off.step(cfg_zero, &running_t, 0.0, 0.004).engine_ffb, 0.0);
+
+        // 3. Not driving -> strictly 0.0.
+        let mut not_driving = running_t;
+        not_driving.driving = false;
+        assert_eq!(eng_off.step(cfg, &not_driving, 0.0, 0.004).engine_ffb, 0.0);
+
+        // 4. Idle (rpm_norm = 0.12, parked) vs Redline (rpm_norm = 0.98) over 0.5 s at 250 Hz:
+        //    - Both produce bounded periodic harmonic oscillation.
+        //    - Redline has higher frequency (more zero crossings) and higher peak amplitude than idle.
+        let sample_run = |rpm_norm: f32, engine_pct: u8, centering_pct: u8, speed: f32, wheel: f32| -> (f32, u32) {
+            let mut eng = FfbEngine::new();
+            let mut c = cfg;
+            c.engine_pct = engine_pct;
+            c.centering_pct = centering_pct;
+            let mut peak = 0.0f32;
+            let mut prev = 0.0f32;
+            let mut crossings = 0u32;
+            for i in 1..=125 {
+                let mut t = road_telem(speed, 0.0, i);
+                t.rpm_norm = rpm_norm;
+                let out = eng.step(c, &t, wheel, 0.004);
+                assert!(out.engine_ffb.abs() <= 0.1601);
+                assert!(out.magnitude.abs() <= DI_FFNOMINALMAX);
+                peak = peak.max(out.engine_ffb.abs());
+                if i > 1 && ((prev < 0.0 && out.engine_ffb >= 0.0) || (prev > 0.0 && out.engine_ffb <= 0.0)) {
+                    crossings += 1;
+                }
+                prev = out.engine_ffb;
+            }
+            (peak, crossings)
+        };
+
+        let (idle_peak, idle_crossings) = sample_run(0.12, 100, 0, 0.0, 0.0);
+        let (mid_peak, mid_crossings) = sample_run(0.55, 100, 0, 15.0, 0.0);
+        let (red_peak, red_crossings) = sample_run(0.98, 100, 0, 28.0, 0.0);
+        let (half_peak, _) = sample_run(0.98, 50, 0, 28.0, 0.0);
+
+        assert!(idle_peak > 0.02 && idle_peak < 0.07, "expected subtle idle thrum: {idle_peak}");
+        assert!(mid_peak > idle_peak && red_peak > mid_peak, "amplitude should rise with RPM: {idle_peak} < {mid_peak} < {red_peak}");
+        assert!(mid_crossings > idle_crossings && red_crossings > mid_crossings, "frequency should rise with RPM: {idle_crossings} < {mid_crossings} < {red_crossings}");
+        assert!((half_peak - red_peak * 0.5).abs() < 0.005, "gain should scale linearly: half={half_peak}, full={red_peak}");
+
+        // 5. High steering torque gently damps Engine FFB so it never fights centering/counter-steer.
+        let (straight_peak, _) = sample_run(0.85, 100, 100, 25.0, 0.0);
+        let (corner_peak, _) = sample_run(0.85, 100, 100, 25.0, 0.9);
+        assert!(
+            corner_peak < straight_peak * 0.80,
+            "high steering torque should duck engine FFB: corner={corner_peak}, straight={straight_peak}"
+        );
     }
 }

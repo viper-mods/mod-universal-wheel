@@ -966,6 +966,7 @@ mod tests {
             center_boost_pct: 0,
             rumble_pct: 0,
             impact_pct: 100,
+            engine_pct: 0,
             rpm_vib_pct: 0,
             invert: false,
         };

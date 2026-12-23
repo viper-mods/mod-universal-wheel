@@ -117,7 +117,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.9</span></h1>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.10-beta.1</span></h1>
       <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
@@ -364,6 +364,16 @@
       </div>
       <div class="row">
         <div class="row-info">
+          <strong>Engine FFB (Live RPM Vibration)</strong>
+          <span>Opt-in subtle full-range engine harmonic vibration scaling from idle (~15 Hz) to redline (~52 Hz), gated to engine running &amp; gently damped under high steering torque (0%–100%).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_engine_pct" min="0" max="100" step="5" value="0" />
+          <span class="val-pill" id="val_ffb_engine_pct">0%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
           <strong>High-RPM / Redline Vibration</strong>
           <span>Opt-in subtle periodic engine buzz above ~78% RPM ramping toward redline (0%–100%, silent when parked or low RPM).</span>
         </div>
@@ -489,6 +499,7 @@
     ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
     ffb_impact_pct: 100,
+    ffb_engine_pct: 0,
     ffb_rpm_vib_pct: 0,
     ffb_invert: false,
     nitro_strength_pct: 100,
@@ -650,6 +661,7 @@
     $("ffb_center_boost_pct").value = String(numVal(m.ffb_center_boost_pct, DEFAULTS.ffb_center_boost_pct));
     $("ffb_rumble_pct").value = String(numVal(m.ffb_rumble_pct, DEFAULTS.ffb_rumble_pct));
     $("ffb_impact_pct").value = String(numVal(m.ffb_impact_pct, DEFAULTS.ffb_impact_pct));
+    $("ffb_engine_pct").value = String(numVal(m.ffb_engine_pct, DEFAULTS.ffb_engine_pct));
     $("ffb_rpm_vib_pct").value = String(numVal(m.ffb_rpm_vib_pct, DEFAULTS.ffb_rpm_vib_pct));
     $("ffb_invert").checked = boolVal(m.ffb_invert, DEFAULTS.ffb_invert);
     $("nitro_strength_pct").value = String(numVal(m.nitro_strength_pct, DEFAULTS.nitro_strength_pct));
@@ -687,6 +699,7 @@
     $("val_ffb_center_boost_pct").textContent = $("ffb_center_boost_pct").value + "%";
     $("val_ffb_rumble_pct").textContent = $("ffb_rumble_pct").value + "%";
     $("val_ffb_impact_pct").textContent = $("ffb_impact_pct").value + "%";
+    $("val_ffb_engine_pct").textContent = $("ffb_engine_pct").value + "%";
     $("val_ffb_rpm_vib_pct").textContent = $("ffb_rpm_vib_pct").value + "%";
     $("val_nitro_strength_pct").textContent = $("nitro_strength_pct").value + "%";
     const hf8On = $("hf8_udp_enabled").checked;
@@ -727,6 +740,7 @@
     m.ffb_center_boost_pct = Number($("ffb_center_boost_pct").value);
     m.ffb_rumble_pct = Number($("ffb_rumble_pct").value);
     m.ffb_impact_pct = Number($("ffb_impact_pct").value);
+    m.ffb_engine_pct = Number($("ffb_engine_pct").value);
     m.ffb_rpm_vib_pct = Number($("ffb_rpm_vib_pct").value);
     m.ffb_invert = $("ffb_invert").checked;
     m.nitro_strength_pct = Number($("nitro_strength_pct").value);
@@ -775,7 +789,7 @@
     "throttle_deadzone_pct", "throttle_linearity_pct", "throttle_invert",
     "brake_deadzone_pct", "brake_linearity_pct", "brake_invert",
     "clutch_deadzone_pct", "clutch_linearity_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert",
-    "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_center_boost_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_rpm_vib_pct", "ffb_invert",
+    "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_center_boost_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_engine_pct", "ffb_rpm_vib_pct", "ffb_invert",
     "nitro_strength_pct",
     "hf8_udp_enabled", "hf8_udp_ip", "hf8_udp_port", "hf8_udp_intensity_pct"
   ].forEach((id) => {

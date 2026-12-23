@@ -683,6 +683,7 @@ mod tests {
     fn brake_to_reverse_off_holds_handbrake_at_standstill() {
         let out = DrivingOutputs {
             steer: Some(0.25),
+            steer_physical: Some(0.25),
             throttle: Some(0.0),
             brake: Some(0.8),
             clutch: Some(0.5),

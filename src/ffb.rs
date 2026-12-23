@@ -30,6 +30,11 @@ pub const DI_FFNOMINALMAX: i32 = 10_000;
 /// Duration of the in-menu `Test FFB Pulse` waveform (milliseconds).
 pub const TEST_PULSE_MS: u64 = 900;
 
+/// Gear shift FFB event kind transmitted in [`Telemetry::shift_kind`].
+pub const SHIFT_NONE: u8 = 0;
+pub const SHIFT_UP: u8 = 1;
+pub const SHIFT_DOWN: u8 = 2;
+
 /// Live vehicle telemetry sampled on the game thread and consumed by the background FFB loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Telemetry {
@@ -63,6 +68,10 @@ pub struct Telemetry {
     pub engine_running: bool,
     /// Normalized engine RPM (`0.0..=1.0`, `1.0` = redline) for Engine FFB & High-RPM vibration.
     pub rpm_norm: f32,
+    /// Latest confirmed gear shift kind (`SHIFT_NONE`, `SHIFT_UP`, `SHIFT_DOWN`).
+    pub shift_kind: u8,
+    /// Monotonic counter incremented ONLY on genuine confirmed gear transitions.
+    pub shift_seq: u32,
     /// Monotonic counter incremented on each fresh game-thread telemetry sample.
     pub seq: u32,
 }
@@ -78,6 +87,8 @@ pub struct FfbSettings {
     pub impact_pct: u16,
     pub engine_pct: u8,
     pub rpm_vib_pct: u8,
+    pub shift_enabled: bool,
+    pub shift_pct: u8,
     pub invert: bool,
 }
 
@@ -92,6 +103,8 @@ impl FfbSettings {
             impact_pct: cfg.ffb_impact_pct.min(200),
             engine_pct: cfg.ffb_engine_pct.min(100),
             rpm_vib_pct: cfg.ffb_rpm_vib_pct.min(100),
+            shift_enabled: cfg.ffb_shift_enabled,
+            shift_pct: cfg.ffb_shift_pct.min(100),
             invert: cfg.ffb_invert,
         }
     }
@@ -110,6 +123,7 @@ pub struct FfbOutput {
     pub impact: f32,
     pub engine_ffb: f32,
     pub rpm_vib: f32,
+    pub shift_ffb: f32,
     /// True if effect should be running; false if effect should be zeroed & stopped.
     pub active: bool,
 }
@@ -131,6 +145,14 @@ pub struct FfbEngine {
     curb_sign: f32,
     curb_elapsed_s: f32,
     curb_alt: bool,
+    last_shift_seq: u32,
+    shift_amp: f32,
+    shift_elapsed_s: f32,
+    shift_dur_s: f32,
+    shift_freq_hz: f32,
+    shift_decay_rate: f32,
+    shift_sign: f32,
+    shift_alt: bool,
     last_telem_seq: u32,
     smoothed_force: f32,
     test_pulse_remaining_s: f32,
@@ -161,6 +183,14 @@ impl FfbEngine {
             curb_sign: 1.0,
             curb_elapsed_s: 10.0,
             curb_alt: false,
+            last_shift_seq: 0,
+            shift_amp: 0.0,
+            shift_elapsed_s: 10.0,
+            shift_dur_s: 0.05,
+            shift_freq_hz: 22.0,
+            shift_decay_rate: 30.0,
+            shift_sign: 1.0,
+            shift_alt: false,
             last_telem_seq: 0,
             smoothed_force: 0.0,
             test_pulse_remaining_s: 0.0,
@@ -175,6 +205,8 @@ impl FfbEngine {
         self.impact_elapsed_s = 10.0;
         self.curb_amp = 0.0;
         self.curb_elapsed_s = 10.0;
+        self.shift_amp = 0.0;
+        self.shift_elapsed_s = 10.0;
         self.smoothed_force = 0.0;
     }
 
@@ -235,6 +267,7 @@ impl FfbEngine {
 
         // Hard safety gate: never output force when disabled, zero strength, or not actively driving.
         if !cfg.enabled || master <= 0.001 || !telem.driving {
+            self.last_shift_seq = telem.shift_seq;
             self.reset();
             return FfbOutput::default();
         }
@@ -322,6 +355,34 @@ impl FfbEngine {
                             self.curb_sign = if self.curb_alt { 1.0 } else { -1.0 };
                         }
                     }
+                }
+            }
+        }
+
+        // 3. Confirmed Gear Shift Tactile Impulse (48 ms sharp upshift / 65 ms softer downshift).
+        if telem.shift_seq != self.last_shift_seq {
+            self.last_shift_seq = telem.shift_seq;
+            if cfg.shift_enabled && cfg.shift_pct > 0 && telem.engine_running && !telem.is_boat {
+                match telem.shift_kind {
+                    SHIFT_UP => {
+                        self.shift_alt = !self.shift_alt;
+                        self.shift_sign = if self.shift_alt { 1.0 } else { -1.0 };
+                        self.shift_amp = 0.36;
+                        self.shift_dur_s = 0.048;
+                        self.shift_freq_hz = 22.0;
+                        self.shift_decay_rate = 30.0;
+                        self.shift_elapsed_s = 0.0;
+                    }
+                    SHIFT_DOWN => {
+                        self.shift_alt = !self.shift_alt;
+                        self.shift_sign = if self.shift_alt { 1.0 } else { -1.0 };
+                        self.shift_amp = 0.25;
+                        self.shift_dur_s = 0.065;
+                        self.shift_freq_hz = 16.0;
+                        self.shift_decay_rate = 22.0;
+                        self.shift_elapsed_s = 0.0;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -483,12 +544,37 @@ impl FfbEngine {
             0.0
         };
 
-        // Smooth base torque gently (keeps DD feel silky) while keeping impacts, rumble & engine crisp.
+        // 8. Gear Shift FFB Tactile Impulse (crisp zero-bias biphasic kick that layers cleanly
+        //    on top of driving FFB without pulling steering off-line).
+        let shift_gain = if cfg.shift_enabled {
+            (cfg.shift_pct as f32 / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let shift_ffb = if self.shift_amp > 0.005 && shift_gain > 0.0 && telem.engine_running && !telem.is_boat {
+            let t = self.shift_elapsed_s + dt * 0.5;
+            self.shift_elapsed_s += dt;
+            if self.shift_elapsed_s > self.shift_dur_s + 0.008 {
+                self.shift_amp = 0.0;
+                0.0
+            } else {
+                let decay = exp_neg_f32(t * self.shift_decay_rate);
+                let wave = sin_f32(t * self.shift_freq_hz * 2.0 * core::f32::consts::PI);
+                (self.shift_sign * self.shift_amp * decay * wave * shift_gain).clamp(-0.45, 0.45)
+            }
+        } else {
+            if !cfg.shift_enabled || shift_gain <= 0.0 {
+                self.shift_amp = 0.0;
+            }
+            0.0
+        };
+
+        // Smooth base torque gently (keeps DD feel silky) while keeping impacts, rumble, shift & engine crisp.
         let base = centering + counter_steer + damper;
         let smooth_alpha = (dt * 35.0).clamp(0.12, 0.75);
         self.smoothed_force += (base - self.smoothed_force) * smooth_alpha;
 
-        let mut total = (self.smoothed_force + rumble + impact + engine_ffb + rpm_vib) * master;
+        let mut total = (self.smoothed_force + rumble + impact + engine_ffb + rpm_vib + shift_ffb) * master;
         if !total.is_finite() {
             total = 0.0;
         }
@@ -506,6 +592,7 @@ impl FfbEngine {
             impact,
             engine_ffb,
             rpm_vib,
+            shift_ffb,
             active: true,
         }
     }
@@ -678,7 +765,7 @@ pub fn status_summary() -> String {
 /// Formats a diagnostic line for `Log Full Device & Axis Snapshot`.
 pub fn diagnostic_line(cfg: &Config) -> String {
     format!(
-        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% eng={}% rpm={}% inv={} mag={} updates={}",
+        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% eng={}% rpm={}% shift={}/{}% inv={} mag={} updates={}",
         status_text(),
         cfg.ffb_enabled,
         cfg.ffb_strength_pct,
@@ -688,6 +775,8 @@ pub fn diagnostic_line(cfg: &Config) -> String {
         cfg.ffb_impact_pct,
         cfg.ffb_engine_pct,
         cfg.ffb_rpm_vib_pct,
+        cfg.ffb_shift_enabled,
+        cfg.ffb_shift_pct,
         cfg.ffb_invert,
         LAST_MAG.load(Relaxed),
         UPDATE_COUNT.load(Relaxed),
@@ -1668,6 +1757,8 @@ mod tests {
             impact_pct: 100,
             engine_pct: 0,
             rpm_vib_pct: 0,
+            shift_enabled: true,
+            shift_pct: 70,
             invert: false,
         }
     }
@@ -1689,6 +1780,8 @@ mod tests {
             airborne: false,
             engine_running: true,
             rpm_norm: 0.0,
+            shift_kind: SHIFT_NONE,
+            shift_seq: 0,
             seq,
         }
     }
@@ -1831,6 +1924,8 @@ mod tests {
             airborne: false,
             engine_running: true,
             rpm_norm: f32::NAN,
+            shift_kind: SHIFT_NONE,
+            shift_seq: 0,
             seq: 2,
         };
         let safe = eng.step(cfg, &nan_telem, f32::NAN, f32::NAN);
@@ -2097,5 +2192,70 @@ mod tests {
             corner_peak < straight_peak * 0.80,
             "high steering torque should duck engine FFB: corner={corner_peak}, straight={straight_peak}"
         );
+    }
+
+    #[test]
+    fn gear_shift_ffb_impulse_upshift_vs_downshift_decays_crisply_and_respects_toggle() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+        cfg.shift_enabled = true;
+        cfg.shift_pct = 100;
+
+        let run_shift = |shift_kind: u8, c: FfbSettings, engine_on: bool, is_boat: bool| -> (f32, f32, f32) {
+            let mut eng = FfbEngine::new();
+            let mut peak = 0.0f32;
+            let mut first = 0.0f32;
+            let mut after_80ms = 0.0f32;
+            for i in 1..=25 {
+                let mut t = road_telem(20.0, 0.0, i);
+                t.engine_running = engine_on;
+                t.is_boat = is_boat;
+                t.shift_seq = 1;
+                t.shift_kind = shift_kind;
+                let out = eng.step(c, &t, 0.0, 0.004);
+                assert!(out.shift_ffb.abs() <= 0.4501);
+                assert!(out.magnitude.abs() <= DI_FFNOMINALMAX);
+                if i == 1 {
+                    first = out.shift_ffb;
+                }
+                peak = peak.max(out.shift_ffb.abs());
+                if i == 22 {
+                    after_80ms = out.shift_ffb;
+                }
+            }
+            (first, peak, after_80ms)
+        };
+
+        let (up_first, up_peak, up_tail) = run_shift(SHIFT_UP, cfg, true, false);
+        let (_dn_first, dn_peak, dn_tail) = run_shift(SHIFT_DOWN, cfg, true, false);
+        assert!(up_first.abs() > 0.05, "upshift should fire immediately on first 4 ms tick: {up_first}");
+        assert!(up_peak > dn_peak, "upshift kick should be sharper than downshift pulse: up={up_peak}, dn={dn_peak}");
+        assert!(dn_peak > 0.10, "downshift should still be crisply tactile: {dn_peak}");
+        assert_eq!(up_tail, 0.0, "upshift pulse (~48 ms) must decay completely by 88 ms: {up_tail}");
+        assert_eq!(dn_tail, 0.0, "downshift pulse (~65 ms) must decay completely by 88 ms: {dn_tail}");
+
+        // Toggle off, 0% strength, engine off, or boat -> strictly 0.0.
+        let mut cfg_off = cfg;
+        cfg_off.shift_enabled = false;
+        assert_eq!(run_shift(SHIFT_UP, cfg_off, true, false).1, 0.0);
+        let mut cfg_zero = cfg;
+        cfg_zero.shift_pct = 0;
+        assert_eq!(run_shift(SHIFT_UP, cfg_zero, true, false).1, 0.0);
+        assert_eq!(run_shift(SHIFT_UP, cfg, false, false).1, 0.0);
+        assert_eq!(run_shift(SHIFT_UP, cfg, true, true).1, 0.0);
+
+        // Consecutive shifts alternate initial sign so steering is never biased left or right.
+        let mut eng = FfbEngine::new();
+        let mut t1 = road_telem(20.0, 0.0, 1);
+        t1.shift_seq = 1;
+        t1.shift_kind = SHIFT_UP;
+        let s1 = eng.step(cfg, &t1, 0.0, 0.008).shift_ffb;
+        let mut t2 = road_telem(25.0, 0.0, 2);
+        t2.shift_seq = 2;
+        t2.shift_kind = SHIFT_UP;
+        let s2 = eng.step(cfg, &t2, 0.0, 0.008).shift_ffb;
+        assert!(s1 * s2 < 0.0, "consecutive shifts must alternate sign: s1={s1}, s2={s2}");
     }
 }

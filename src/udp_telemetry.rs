@@ -968,6 +968,8 @@ mod tests {
             impact_pct: 100,
             engine_pct: 0,
             rpm_vib_pct: 0,
+            shift_enabled: true,
+            shift_pct: 70,
             invert: false,
         };
 

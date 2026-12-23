@@ -47,6 +47,7 @@ pub struct WheelState {
     pub telem_seq: u32,
     pub hf8_was_active: bool,
     pub hf8_tracker: udp_telemetry::Hf8CueTracker,
+    pub gear_tracker: crate::GearShiftTracker,
     pub est_gear: u8,
 }
 
@@ -70,6 +71,7 @@ impl WheelState {
             telem_seq: 0,
             hf8_was_active: false,
             hf8_tracker: udp_telemetry::Hf8CueTracker::new(),
+            gear_tracker: crate::GearShiftTracker::new(),
             est_gear: 1,
         }
     }
@@ -325,6 +327,11 @@ impl WheelMenu {
             Row::action("High-RPM Vibration")
                 .detail(format!("{}%", cfg.ffb_rpm_vib_pct))
                 .description("Enter: cycle 0%..100% subtle wheel buzz above 78% RPM to redline (0% default; silent parked)"),
+            Row::toggle("Gear Shift FFB", cfg.ffb_shift_enabled)
+                .description("Crisp tactile FFB kick when a gear shift engages (distinct upshift & downshift feel)"),
+            Row::action("Gear Shift FFB Strength")
+                .detail(format!("{}%", cfg.ffb_shift_pct))
+                .description("Enter: cycle 0%..100% gear shift kick intensity (70% default)"),
             Row::toggle("Invert FFB Direction", cfg.ffb_invert)
                 .description("Flip FFB torque polarity if your wheel pulls away from center instead of centering"),
             Row::action("Test FFB Pulse")
@@ -860,6 +867,10 @@ impl MenuHandler for WheelMenu {
                                 should_save = true;
                             }
                             10 => {
+                                st.cfg.ffb_shift_pct = step10(st.cfg.ffb_shift_pct);
+                                should_save = true;
+                            }
+                            12 => {
                                 if !st.cfg.ffb_enabled {
                                     note = Some(String::from("Enable Force Feedback first to run Test FFB Pulse."));
                                 } else {
@@ -981,7 +992,8 @@ impl MenuHandler for WheelMenu {
                             st.mt.request_reprobe();
                         }
                         (PAGE_FFB, 0) => st.cfg.ffb_enabled = on,
-                        (PAGE_FFB, 9) => st.cfg.ffb_invert = on,
+                        (PAGE_FFB, 9) => st.cfg.ffb_shift_enabled = on,
+                        (PAGE_FFB, 11) => st.cfg.ffb_invert = on,
                         (PAGE_HF8, 0) => {
                             st.cfg.hf8_udp_enabled = on;
                             if !on {

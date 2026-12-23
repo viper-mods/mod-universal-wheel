@@ -27,7 +27,7 @@ use crate::menu::{WheelMenu, WheelState};
 
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.10";
+const MOD_VERSION: &str = "0.1.11-beta.1";
 const TICK_MS: u64 = 80;
 const MT_TICK_MS: u64 = 16;
 
@@ -35,6 +35,98 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 static WAS_DRIVING: AtomicBool = AtomicBool::new(false);
 static DRIVE_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_DRIVE_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Pure per-vehicle gear transition detector for Gear Shift FFB.
+///
+/// Tracks actual engaged vehicle gears (`1..=8`) from either the Direct Manual Transmission Bridge
+/// (confirmed `ok=true` shifts) or GTA VI's live `CTransmission::current_gear`, firing a crisp
+/// `SHIFT_UP` / `SHIFT_DOWN` event only when a genuine forward gear engages — ignoring initial
+/// vehicle entry, Neutral/Reverse spam, failed/ground shifts, and rapid gear-hunting chatter.
+#[derive(Clone, Copy, Debug)]
+pub struct GearShiftTracker {
+    pub veh_addr: usize,
+    pub prev_gear: Option<i8>,
+    pub last_fwd_gear: Option<i8>,
+    pub last_shift_ms: u64,
+    pub shift_seq: u32,
+    pub shift_kind: u8,
+}
+
+impl GearShiftTracker {
+    pub const COOLDOWN_MS: u64 = 120;
+
+    pub const fn new() -> Self {
+        Self {
+            veh_addr: 0,
+            prev_gear: None,
+            last_fwd_gear: None,
+            last_shift_ms: 0,
+            shift_seq: 0,
+            shift_kind: ffb::SHIFT_NONE,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.veh_addr = 0;
+        self.prev_gear = None;
+        self.last_fwd_gear = None;
+        self.last_shift_ms = 0;
+        self.shift_kind = ffb::SHIFT_NONE;
+    }
+
+    /// Updates gear state for `veh_addr` at `now_ms`. Returns `(shift_seq, shift_kind)`.
+    pub fn update(&mut self, veh_addr: usize, now_ms: u64, actual_gear: Option<i8>) -> (u32, u8) {
+        if veh_addr == 0 {
+            self.reset();
+            return (self.shift_seq, ffb::SHIFT_NONE);
+        }
+        if self.veh_addr != veh_addr {
+            self.veh_addr = veh_addr;
+            self.prev_gear = actual_gear;
+            self.last_fwd_gear = actual_gear.filter(|&g| g >= 1);
+            self.last_shift_ms = now_ms;
+            self.shift_kind = ffb::SHIFT_NONE;
+            return (self.shift_seq, ffb::SHIFT_NONE);
+        }
+        let Some(g) = actual_gear else {
+            return (self.shift_seq, self.shift_kind);
+        };
+        if self.prev_gear == Some(g) {
+            return (self.shift_seq, self.shift_kind);
+        }
+        if g <= 0 {
+            // Neutral (0) or Reverse (-1): remember last forward gear across Neutral (`1 -> N -> 2`)
+            // and never spam kicks on neutral/reverse transitions.
+            self.prev_gear = Some(g);
+            return (self.shift_seq, self.shift_kind);
+        }
+        // Forward gear `1..=8` engaged!
+        let prev = self.prev_gear;
+        self.prev_gear = Some(g);
+        let prev_fwd = self.last_fwd_gear;
+        self.last_fwd_gear = Some(g);
+
+        if prev.is_none() {
+            // First gear observation after vehicle entry — seed quietly without kicking.
+            return (self.shift_seq, self.shift_kind);
+        }
+        if now_ms.saturating_sub(self.last_shift_ms) < Self::COOLDOWN_MS {
+            return (self.shift_seq, self.shift_kind);
+        }
+        let kind = match prev_fwd {
+            Some(pf) if g > pf => ffb::SHIFT_UP,
+            Some(pf) if g < pf => ffb::SHIFT_DOWN,
+            Some(_) => ffb::SHIFT_NONE, // Same gear re-engaged after brief Neutral (`2 -> N -> 2`)
+            None => ffb::SHIFT_UP,      // First forward gear engaged from Neutral (`N -> 1`)
+        };
+        if kind != ffb::SHIFT_NONE {
+            self.shift_seq = self.shift_seq.wrapping_add(1);
+            self.shift_kind = kind;
+            self.last_shift_ms = now_ms;
+        }
+        (self.shift_seq, self.shift_kind)
+    }
+}
 
 /// Pure per-vehicle headlight & turn-signal stalk state machine driven by rising wheel button edges.
 ///
@@ -113,7 +205,10 @@ impl VehicleLightsState {
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod veh_lights_native {
+    use core::sync::atomic::{AtomicU8, Ordering};
     use viper_rt::command::{self, Args, Handle};
+    use viper_rt::layout::game as g_layout;
+    use viper_rt::sys;
 
     // Binary-verified GTA VI 1.0.2.1 RVAs (`profiles/natives.1.0.2.1.json`).
     const RVA_SET_VEHICLE_LIGHTS: usize = 0x04A9_3C10;           // (handle, i32 mode: 1=OFF, 2=ON)
@@ -121,6 +216,95 @@ mod veh_lights_native {
     const RVA_SET_VEHICLE_INDICATOR_LIGHTS: usize = 0x04A9_38A0; // (handle, i32 side: 1=Left, 0=Right, bool on)
     const RVA_HAS_ENTITY_COLLIDED_WITH_ANYTHING: usize = 0x03C0_D360; // (handle) -> bool
     const RVA_GET_IS_VEHICLE_ENGINE_RUNNING: usize = 0x04A8_39C0;     // (handle) -> bool
+
+    // VehicleTransmissionComponent (ECS comp 16): embeds `CTransmission` at `+0x10`.
+    const GET_TRANS_COMP_RVA: usize = 0x0505_6860;
+    const GET_TRANS_COMP_SIG: &[u8] = &[
+        0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D,
+        0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1,
+    ];
+    const TRANS_EMBED_OFF: usize = 0x10;
+    const TRANS_CURRENT_GEAR_OFF: usize = 0xC4;
+    const TRANS_NUM_GEARS_OFF: usize = 0xD4;
+    const TRANS_REV_GEAR_IDX_OFF: usize = 0xE4;
+    const TRANS_FIRST_FWD_IDX_OFF: usize = 0xE8;
+    const TRANS_IS_CVT_OFF: usize = 0xF5;
+
+    fn plausible(p: usize) -> bool {
+        p >= 0x1_0000 && p < 0x0000_8000_0000_0000 && (p & 7) == 0
+    }
+
+    fn readable(addr: usize, len: usize) -> bool {
+        if addr < 0x1_0000 || len == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let Some(r) = sys::query(addr) else {
+            return false;
+        };
+        r.readable() && end <= r.base.saturating_add(r.size)
+    }
+
+    fn trans_comp_verified() -> bool {
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        match STATE.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        let base = viper::hooks::game_base();
+        let addr = base.wrapping_add(GET_TRANS_COMP_RVA);
+        let ok = base != 0
+            && readable(addr, GET_TRANS_COMP_SIG.len())
+            && unsafe { core::slice::from_raw_parts(addr as *const u8, GET_TRANS_COMP_SIG.len()) == GET_TRANS_COMP_SIG };
+        STATE.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+        ok
+    }
+
+    /// Reads the player's actual engaged vehicle gear (`-1` = R, `0` = N, `1..=8` = forward)
+    /// directly from GTA VI's `CTransmission`, returning `None` for CVT/electric or unavailable.
+    pub fn read_vehicle_gear(veh_ptr: usize) -> Option<i8> {
+        if !trans_comp_verified() || !plausible(veh_ptr) || !readable(veh_ptr + g_layout::entity::ID, 4) {
+            return None;
+        }
+        let base = viper::hooks::game_base();
+        unsafe {
+            let ecs_id = ((veh_ptr + g_layout::entity::ID) as *const u32).read();
+            let get_trans: extern "C" fn(u32) -> usize =
+                core::mem::transmute(base + GET_TRANS_COMP_RVA);
+            let comp = get_trans(ecs_id);
+            if !plausible(comp) {
+                return None;
+            }
+            let trans = comp + TRANS_EMBED_OFF;
+            if !readable(trans, 0x100) {
+                return None;
+            }
+            let is_cvt = ((trans + TRANS_IS_CVT_OFF) as *const u8).read() != 0;
+            if is_cvt {
+                return None;
+            }
+            let num_gears = ((trans + TRANS_NUM_GEARS_OFF) as *const i32).read();
+            if !(2..=16).contains(&num_gears) {
+                return None;
+            }
+            let rev_raw = ((trans + TRANS_REV_GEAR_IDX_OFF) as *const i32).read();
+            let first_raw = ((trans + TRANS_FIRST_FWD_IDX_OFF) as *const i32).read();
+            let cur = ((trans + TRANS_CURRENT_GEAR_OFF) as *const i32).read();
+            let rev_idx = if rev_raw >= 0 && rev_raw < num_gears { rev_raw } else { 0 };
+            let first_fwd = if first_raw >= 1 && first_raw < num_gears { first_raw } else { 1 };
+            let top = (num_gears - first_fwd).clamp(1, 8);
+            if cur >= first_fwd {
+                Some(((cur - first_fwd + 1).clamp(1, top)) as i8)
+            } else if cur == rev_idx {
+                Some(-1)
+            } else {
+                Some(0)
+            }
+        }
+    }
 
     pub fn has_collided(h: Handle) -> bool {
         let base = viper::hooks::game_base();
@@ -184,6 +368,9 @@ mod veh_lights_native {
     }
     pub fn is_engine_running(_h: Handle) -> bool {
         true
+    }
+    pub fn read_vehicle_gear(_veh_ptr: usize) -> Option<i8> {
+        None
     }
 }
 
@@ -539,6 +726,8 @@ fn read_mod_toml_settings(m: &Mod) -> Vec<(String, String)> {
         "ffb_impact_pct",
         "ffb_engine_pct",
         "ffb_rpm_vib_pct",
+        "ffb_shift_enabled",
+        "ffb_shift_pct",
         "ffb_invert",
         "nitro_strength_pct",
         "hf8_udp_enabled",
@@ -677,11 +866,17 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                 .map(veh_lights_native::is_engine_running)
                 .unwrap_or(true);
             if let (Ok(vel), Ok([right, fwd, up])) = (veh.velocity(), veh.basis()) {
-                // 60 Hz FFB telemetry sampling (velocity deltas, roll/pitch curb jerk, RPM & collision flag).
+                // 60 Hz FFB telemetry sampling (velocity deltas, roll/pitch curb jerk, gear shifts, RPM & collision flag).
                 let vtype = st.active_vtype;
+                let actual_gear = if mt_bridge::is_mt_enabled() {
+                    st.mt.confirmed_gear.or_else(|| veh_lights_native::read_vehicle_gear(veh_addr))
+                } else {
+                    veh_lights_native::read_vehicle_gear(veh_addr)
+                };
                 let (telem, d_yaw) = publish_vehicle_telemetry(
                     &mut st,
                     veh_addr,
+                    now,
                     vtype,
                     vel,
                     [right, fwd, up],
@@ -690,6 +885,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                     out.throttle.unwrap_or(0.0),
                     out.clutch.unwrap_or(0.0),
                     out.active_h_gear(),
+                    actual_gear,
                 );
 
                 // Opt-in 60 Hz 1:1 wheel-synced NLR HFS / HF8 Pro (Forza Horizon 5 324-byte) UDP telemetry.
@@ -761,6 +957,7 @@ fn mt_bridge_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
 fn publish_vehicle_telemetry(
     st: &mut WheelState,
     veh_addr: usize,
+    now_ms: u64,
     vtype: u8,
     vel: viper::Vec3,
     basis: [viper::Vec3; 3],
@@ -769,6 +966,7 @@ fn publish_vehicle_telemetry(
     throttle: f32,
     clutch: f32,
     gear_hint: Option<i8>,
+    actual_gear: Option<i8>,
 ) -> (ffb::Telemetry, f32) {
     let [right, fwd, up] = basis;
     let fwd_speed = vel.x * fwd.x + vel.y * fwd.y + vel.z * fwd.z;
@@ -824,6 +1022,7 @@ fn publish_vehicle_telemetry(
     );
     st.est_gear = est_gear;
     let rpm_norm = if engine_running { raw_rpm_norm } else { 0.0 };
+    let (shift_seq, shift_kind) = st.gear_tracker.update(veh_addr, now_ms, actual_gear);
     let telem = ffb::Telemetry {
         driving: true,
         is_boat: matches!(vtype, 2 | 13),
@@ -840,6 +1039,8 @@ fn publish_vehicle_telemetry(
         airborne: vert_speed.abs() > 3.5 || up.z < 0.35,
         engine_running,
         rpm_norm,
+        shift_kind,
+        shift_seq,
         seq: st.telem_seq,
     };
     worker::set_telemetry(telem);
@@ -898,7 +1099,8 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
                             let engine_running = veh_handle
                                 .map(veh_lights_native::is_engine_running)
                                 .unwrap_or(true);
-                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, vtype, vel, basis, collided, engine_running, 0.0, 0.0, None).0.fwd_speed_ms;
+                            let actual_gear = veh_lights_native::read_vehicle_gear(addr);
+                            fwd_speed = publish_vehicle_telemetry(&mut st, addr, now, vtype, vel, basis, collided, engine_running, 0.0, 0.0, None, actual_gear).0.fwd_speed_ms;
                         }
                     } else {
                         fwd_speed = st.prev_fwd;
@@ -949,6 +1151,7 @@ fn driving_tick(g: &Game<'_>, state: &Rc<RefCell<WheelState>>) {
             st.prev_veh_addr = 0;
             st.nitro.reset_driving();
             st.lights.reset_driving();
+            st.gear_tracker.reset();
         }
         worker::set_driving_state(false, 0.0);
         inject::set_active(false, false);
@@ -1281,5 +1484,38 @@ mod persist_tests {
         ls.sync_vehicle(0x2000);
         assert_eq!(ls.headlight_stage, 0);
         assert!(!ls.signal_left && !ls.signal_right);
+    }
+
+    #[test]
+    fn gear_shift_tracker_detects_upshift_downshift_and_ignores_entry_neutral_reverse_spam() {
+        let mut tr = GearShiftTracker::new();
+
+        // Initial vehicle entry in 1st gear -> seeds quietly, no kick.
+        assert_eq!(tr.update(0x1000, 1000, Some(1)), (0, ffb::SHIFT_NONE));
+
+        // 1 -> 2 upshift after cooldown -> seq 1, SHIFT_UP.
+        assert_eq!(tr.update(0x1000, 1200, Some(2)), (1, ffb::SHIFT_UP));
+
+        // 2 -> Neutral (0) -> Reverse (-1) -> Neutral (0): no spam kicks!
+        assert_eq!(tr.update(0x1000, 1400, Some(0)), (1, ffb::SHIFT_UP));
+        assert_eq!(tr.update(0x1000, 1600, Some(-1)), (1, ffb::SHIFT_UP));
+        assert_eq!(tr.update(0x1000, 1800, Some(0)), (1, ffb::SHIFT_UP));
+
+        // H-shifter pass through Neutral into 3rd (last_fwd was 2) -> seq 2, SHIFT_UP!
+        assert_eq!(tr.update(0x1000, 2000, Some(3)), (2, ffb::SHIFT_UP));
+
+        // Rapid chatter within 120 ms cooldown is suppressed.
+        assert_eq!(tr.update(0x1000, 2050, Some(4)), (2, ffb::SHIFT_UP));
+
+        // 4 -> Neutral -> 2nd downshift -> seq 3, SHIFT_DOWN!
+        assert_eq!(tr.update(0x1000, 2300, Some(0)), (2, ffb::SHIFT_UP));
+        assert_eq!(tr.update(0x1000, 2500, Some(2)), (3, ffb::SHIFT_DOWN));
+
+        // Brief Neutral lift back into same gear (2 -> N -> 2) -> no spurious kick!
+        assert_eq!(tr.update(0x1000, 2700, Some(0)), (3, ffb::SHIFT_DOWN));
+        assert_eq!(tr.update(0x1000, 2900, Some(2)), (3, ffb::SHIFT_DOWN));
+
+        // Switching to a new vehicle seeds quietly without firing.
+        assert_eq!(tr.update(0x2000, 3100, Some(3)), (3, ffb::SHIFT_NONE));
     }
 }

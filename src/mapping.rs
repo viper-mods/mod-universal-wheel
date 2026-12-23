@@ -434,6 +434,10 @@ pub struct Config {
     pub ffb_engine_pct: u8,
     /// Opt-in High-RPM / redline wheel FFB vibration (`0..=100%`, default `0` = off).
     pub ffb_rpm_vib_pct: u8,
+    /// Tactile Gear Shift FFB impulse on confirmed upshifts & downshifts (default `true`).
+    pub ffb_shift_enabled: bool,
+    /// Gear Shift FFB impulse strength (`0..=100%`, default `70`).
+    pub ffb_shift_pct: u8,
     /// Invert FFB torque direction if a wheelbase reverses X-axis force polarity.
     pub ffb_invert: bool,
     /// v0.1.5-beta.2: Nitro / Boost forward acceleration strength (`25..=200%`, default `100`).
@@ -482,6 +486,8 @@ impl Default for Config {
             ffb_impact_pct: 100,
             ffb_engine_pct: 0,
             ffb_rpm_vib_pct: 0,
+            ffb_shift_enabled: true,
+            ffb_shift_pct: 70,
             ffb_invert: false,
             nitro_strength_pct: 100,
             hf8_udp_enabled: false,
@@ -567,6 +573,8 @@ impl Config {
         kv.push((String::from("wheel.ffb_impact"), format!("{}", self.ffb_impact_pct)));
         kv.push((String::from("wheel.ffb_engine"), format!("{}", self.ffb_engine_pct)));
         kv.push((String::from("wheel.ffb_rpm_vib"), format!("{}", self.ffb_rpm_vib_pct)));
+        kv.push((String::from("wheel.ffb_shift_enabled"), b(self.ffb_shift_enabled)));
+        kv.push((String::from("wheel.ffb_shift"), format!("{}", self.ffb_shift_pct)));
         kv.push((String::from("wheel.ffb_invert"), b(self.ffb_invert)));
         kv.push((String::from("wheel.nitro_strength"), format!("{}", self.nitro_strength_pct)));
         kv.push((String::from("wheel.hf8_enabled"), b(self.hf8_udp_enabled)));
@@ -705,6 +713,18 @@ impl Config {
             .and_then(|s| s.trim().parse::<u8>().ok())
         {
             self.ffb_rpm_vib_pct = v.min(100);
+        }
+        if let Some(v) = get("wheel.ffb_shift_enabled")
+            .or_else(|| get("ffb_shift_enabled"))
+            .and_then(parse_bool)
+        {
+            self.ffb_shift_enabled = v;
+        }
+        if let Some(v) = get("wheel.ffb_shift")
+            .or_else(|| get("ffb_shift_pct"))
+            .and_then(|s| s.trim().parse::<u8>().ok())
+        {
+            self.ffb_shift_pct = v.min(100);
         }
         if let Some(v) = get("wheel.ffb_invert").or_else(|| get("ffb_invert")).and_then(parse_bool) {
             self.ffb_invert = v;
@@ -872,14 +892,20 @@ impl Config {
                 if let Some(dev) = devices::find_device(devs, bind.dev) {
                     if let Some(ax) = dev.axis(bind.page, bind.usage) {
                         if ax.seen {
-                            bind.rest = ax.raw;
                             let lo = if bind.cal_min < bind.cal_max { bind.cal_min.min(ax.min) } else { ax.min };
                             let hi = if bind.cal_min < bind.cal_max { bind.cal_max.max(ax.max) } else { ax.max };
                             bind.cal_min = lo;
                             bind.cal_max = hi;
-                            if !role.is_bidirectional() && hi > lo {
-                                let mid = lo as i64 + (hi as i64 - lo as i64) / 2;
-                                bind.auto_invert = (ax.raw as i64) > mid;
+                            if role.is_bidirectional() {
+                                // Steering wheels always center on their hardware logical midpoint
+                                // (never capture an unpowered DD rim resting slightly off-center).
+                                bind.rest = axis_midpoint(lo, hi);
+                            } else {
+                                bind.rest = ax.raw;
+                                if hi > lo {
+                                    let mid = lo as i64 + (hi as i64 - lo as i64) / 2;
+                                    bind.auto_invert = (ax.raw as i64) > mid;
+                                }
                             }
                             updated += 1;
                         }
@@ -917,7 +943,7 @@ impl Config {
             self.mt_shift_preset.label(),
         ));
         lines.push(format!(
-            "  ffb: enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% eng={}% rpm_vib={}% inv={} | nitro={}% | hf8_udp={} {}:{} ({}%)",
+            "  ffb: enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% eng={}% rpm_vib={}% shift={}/{}% inv={} | nitro={}% | hf8_udp={} {}:{} ({}%)",
             self.ffb_enabled,
             self.ffb_strength_pct,
             self.ffb_centering_pct,
@@ -926,6 +952,8 @@ impl Config {
             self.ffb_impact_pct,
             self.ffb_engine_pct,
             self.ffb_rpm_vib_pct,
+            self.ffb_shift_enabled,
+            self.ffb_shift_pct,
             self.ffb_invert,
             self.nitro_strength_pct,
             self.hf8_udp_enabled,
@@ -963,6 +991,9 @@ impl Config {
 pub struct DrivingOutputs {
     /// `-1.0` (full left) to `+1.0` (full right); `None` if steering unbound.
     pub steer: Option<f32>,
+    /// Linear, deadzone-free physical wheel position (`-1.0..=+1.0`) centered strictly on the
+    /// hardware logical midpoint `(lo + hi) / 2` for symmetric FFB self-centering.
+    pub steer_physical: Option<f32>,
     /// `0.0..=1.0`; `None` if throttle unbound.
     pub throttle: Option<f32>,
     /// `0.0..=1.0`; `None` if brake unbound.
@@ -1080,7 +1111,40 @@ pub fn apply_pedal_linearity(x: f32, linearity_pct: u16) -> f32 {
     pedal_curve_pow(x, pct as f32 / 100.0)
 }
 
-/// Maps raw steering axis to `-1.0..=1.0` with resting center, deadzone, linearity, lock gain & invert.
+/// Exact integer hardware logical midpoint for a bidirectional steering axis
+/// (`0..65535 -> 32768`, `-32768..32767 -> 0`).
+pub fn axis_midpoint(lo: i32, hi: i32) -> i32 {
+    ((lo as i64 + hi as i64 + 1) / 2) as i32
+}
+
+/// Maps raw steering axis linearly to `-1.0..=+1.0` around the exact hardware logical midpoint
+/// `(lo + hi) * 0.5` with zero deadzone and zero `bind.rest` offset bias (used for symmetric FFB).
+pub fn map_steering_physical(
+    raw: i32,
+    bind: &AxisBind,
+    axis_min: i32,
+    axis_max: i32,
+    user_invert: bool,
+) -> f32 {
+    let lo = if bind.cal_min < bind.cal_max { bind.cal_min } else { axis_min };
+    let hi = if bind.cal_min < bind.cal_max { bind.cal_max } else { axis_max };
+    if hi <= lo {
+        return 0.0;
+    }
+    let center = (lo as f64 + hi as f64) * 0.5;
+    let half = ((hi as f64 - lo as f64) * 0.5).max(1.0);
+    let mut v = ((raw as f64 - center) / half).clamp(-1.0, 1.0) as f32;
+    if v.abs() < 1e-4 {
+        v = 0.0;
+    }
+    if bind.auto_invert ^ user_invert {
+        v = -v;
+    }
+    v
+}
+
+/// Maps raw steering axis to `-1.0..=1.0` with hardware logical midpoint centering, deadzone,
+/// linearity, lock gain & invert.
 pub fn map_steering(
     raw: i32,
     bind: &AxisBind,
@@ -1091,22 +1155,7 @@ pub fn map_steering(
     linearity_tenths: u8,
     user_invert: bool,
 ) -> f32 {
-    let lo = if bind.cal_min < bind.cal_max { bind.cal_min } else { axis_min };
-    let hi = if bind.cal_min < bind.cal_max { bind.cal_max } else { axis_max };
-    if hi <= lo {
-        return 0.0;
-    }
-    let center = if bind.rest > lo && bind.rest < hi {
-        bind.rest as f64
-    } else {
-        (lo as f64 + hi as f64) * 0.5
-    };
-    let half = ((hi as f64 - center).max(center - lo as f64)).max(1.0);
-    let mut v = ((raw as f64 - center) / half).clamp(-1.0, 1.0) as f32;
-    let inv = bind.auto_invert ^ user_invert;
-    if inv {
-        v = -v;
-    }
+    let v = map_steering_physical(raw, bind, axis_min, axis_max, user_invert);
     let dz = (deadzone_pct as f32 / 100.0).clamp(0.0, 0.25);
     let av = if v < 0.0 { -v } else { v };
     if av <= dz {
@@ -1187,6 +1236,7 @@ pub fn compute(cfg: &Config, devs: &[InputDevice]) -> DrivingOutputs {
 
     if let Some(bind) = &cfg.axes[AxisRole::Steering as usize] {
         if let Some((raw, lo, hi)) = sample_of(bind) {
+            out.steer_physical = Some(map_steering_physical(raw, bind, lo, hi, cfg.steer_invert));
             out.steer = Some(map_steering(
                 raw,
                 bind,
@@ -1417,7 +1467,11 @@ impl LearnSession {
                                 dev: bl.dev,
                                 page: bl.page,
                                 usage: bl.usage,
-                                rest: bl.rest,
+                                rest: if role.is_bidirectional() {
+                                    axis_midpoint(cal_min, cal_max)
+                                } else {
+                                    bl.rest
+                                },
                                 cal_min,
                                 cal_max,
                                 auto_invert,
@@ -1433,7 +1487,7 @@ impl LearnSession {
                                 dev: bl.dev,
                                 page: bl.page,
                                 usage: bl.usage,
-                                rest: bl.rest,
+                                rest: axis_midpoint(bl.min, bl.max),
                                 cal_min: bl.min,
                                 cal_max: bl.max,
                                 auto_invert: false,
@@ -2095,5 +2149,104 @@ mod tests {
         assert!((out.throttle.unwrap() - 0.5f32.powf(1.5)).abs() < 1e-4);
         assert!((out.brake.unwrap() - 0.5f32.powf(2.0)).abs() < 1e-4);
         assert!((out.clutch.unwrap() - 0.5f32.powf(0.75)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn steering_always_centers_on_hardware_midpoint_ignoring_offcenter_saved_rest() {
+        // Reproduces HUC Tonton's exact MOZA R9 Base log (`range=0..65535`, stale saved `rest=31844`).
+        let moza = DeviceKey { vid: 0x346E, pid: 0x0002, occ: 0 };
+        let stale_bind = AxisBind {
+            dev: moza,
+            page: 0x01,
+            usage: 0x30,
+            rest: 31844, // ~13 deg left of true center 32768!
+            cal_min: 0,
+            cal_max: 65535,
+            auto_invert: false,
+        };
+
+        // At true hardware center (32768), BOTH game steering and physical FFB wheel position MUST be 0.0!
+        assert_eq!(map_steering_physical(32768, &stale_bind, 0, 65535, false), 0.0);
+        assert_eq!(map_steering(32768, &stale_bind, 0, 65535, 1.5, 0, 13, false), 0.0);
+
+        // Full left (0) and full right (65535) must be strictly symmetric (-1.0 / +1.0).
+        assert!((map_steering_physical(0, &stale_bind, 0, 65535, false) + 1.0).abs() < 1e-4);
+        assert!((map_steering_physical(65535, &stale_bind, 0, 65535, false) - 1.0).abs() < 1e-4);
+
+        // Symmetric deflection around hardware center (32768 ± 4096) produces equal & opposite forces.
+        let left = map_steering_physical(32768 - 4096, &stale_bind, 0, 65535, false);
+        let right = map_steering_physical(32768 + 4096, &stale_bind, 0, 65535, false);
+        assert!((left + right).abs() < 1e-4 && right > 0.12);
+
+        // Signed -32768..32767 wheelbase also centers cleanly at 0.
+        let signed_bind = AxisBind { rest: -1500, cal_min: -32768, cal_max: 32767, ..stale_bind };
+        assert_eq!(map_steering_physical(0, &signed_bind, -32768, 32767, false), 0.0);
+        assert_eq!(map_steering(0, &signed_bind, -32768, 32767, 1.0, 0, 10, false), 0.0);
+
+        // Move-to-Bind starting with an unpowered DD wheel slumped at 31844 MUST store hardware midpoint 32768.
+        let make_moza = |raw: i32| {
+            alloc::vec![InputDevice {
+                key: moza,
+                name: String::from("MOZA R9 Base"),
+                backend: Backend::Hid,
+                tag: String::from("vid_346e&pid_0002&mi_02"),
+                axes: alloc::vec![AxisSample {
+                    page: 0x01,
+                    usage: 0x30,
+                    name: String::from("X"),
+                    raw,
+                    min: 0,
+                    max: 65535,
+                    seen: true,
+                    travel: Some((0, 65535)),
+                }],
+                button_count: 128,
+                pressed: Vec::new(),
+                live: true,
+                reports: 50,
+                note: String::new(),
+            }]
+        };
+        let mut learn = LearnSession::start_axis(AxisRole::Steering, &make_moza(31844), 1000);
+        let bound = match learn.step(&make_moza(48000), 1100) {
+            LearnResult::BoundAxis(AxisRole::Steering, b) => b,
+            other => panic!("expected BoundAxis Steering, got {other:?}"),
+        };
+        assert_eq!(bound.rest, 32768, "steering bind must store hardware midpoint 32768, not slumped rim 31844");
+
+        // Recalibrating resting centers while wheel sits off-center at 31844 resets steering rest to 32768.
+        let mut cfg = Config::default();
+        cfg.axes[AxisRole::Steering as usize] = Some(stale_bind);
+        assert_eq!(cfg.recalibrate_resting_centers(&make_moza(31844)), 1);
+        assert_eq!(cfg.axes[AxisRole::Steering as usize].unwrap().rest, 32768);
+
+        // Deadzone on game steering does NOT create a deadzone hole on physical FFB steering.
+        cfg.steer_deadzone_pct = 10;
+        let out_near_center = compute(&cfg, &make_moza(32768 + 1500));
+        assert_eq!(out_near_center.steer, Some(0.0));
+        assert!(out_near_center.steer_physical.unwrap() > 0.04);
+    }
+
+    #[test]
+    fn gear_shift_ffb_config_round_trips_store_and_toml() {
+        let mut cfg = Config::default();
+        assert!(cfg.ffb_shift_enabled);
+        assert_eq!(cfg.ffb_shift_pct, 70);
+
+        cfg.ffb_shift_enabled = false;
+        cfg.ffb_shift_pct = 85;
+        let kv = cfg.to_kv();
+        let mut restored = Config::default();
+        restored.apply_kv(|k| kv.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str()));
+        assert!(!restored.ffb_shift_enabled);
+        assert_eq!(restored.ffb_shift_pct, 85);
+
+        let toml = [
+            ("ffb_shift_enabled", "true"),
+            ("ffb_shift_pct", "140"),
+        ];
+        restored.apply_kv(|k| toml.iter().find(|(pk, _)| *pk == k).map(|(_, v)| *v));
+        assert!(restored.ffb_shift_enabled);
+        assert_eq!(restored.ffb_shift_pct, 100);
     }
 }

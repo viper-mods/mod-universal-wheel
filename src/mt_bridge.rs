@@ -107,6 +107,8 @@ pub struct MtBridgeState {
     pub clutch_reengage_streak: u8,
     pub logged_connect: bool,
     pub shift_log_count: u8,
+    /// Last gear confirmed by Manual Transmission (`-1` = R, `0` = N, `1..=8` = forward).
+    pub confirmed_gear: Option<i8>,
 }
 
 impl Default for MtBridgeState {
@@ -134,6 +136,7 @@ impl MtBridgeState {
             clutch_reengage_streak: 0,
             logged_connect: false,
             shift_log_count: 0,
+            confirmed_gear: None,
         }
     }
 
@@ -213,6 +216,7 @@ impl MtBridgeState {
             self.clutch_armed_for_release = false;
             self.clutch_released_at_ms = 0;
             self.clutch_reengage_streak = 0;
+            self.confirmed_gear = None;
             return actions;
         }
 
@@ -430,12 +434,15 @@ impl MtBridgeState {
                 }
                 MtAction::ShiftUp => match g.call_export(MT_MODULE, "shift_up", &Args::new()) {
                     Ok(res) => {
+                        let actual = res.int(0).unwrap_or(0) as i8;
+                        let ok = res.bool(1).unwrap_or(false);
+                        if ok {
+                            self.confirmed_gear = Some(actual);
+                        }
                         if self.shift_log_count < 12 {
                             self.shift_log_count += 1;
                             viper::log!(
-                                "universal-wheel: mt bridge shift_up -> gear={} ok={}",
-                                res.int(0).unwrap_or(0),
-                                res.bool(1).unwrap_or(false)
+                                "universal-wheel: mt bridge shift_up -> gear={actual} ok={ok}"
                             );
                         }
                     }
@@ -446,12 +453,15 @@ impl MtBridgeState {
                 },
                 MtAction::ShiftDown => match g.call_export(MT_MODULE, "shift_down", &Args::new()) {
                     Ok(res) => {
+                        let actual = res.int(0).unwrap_or(0) as i8;
+                        let ok = res.bool(1).unwrap_or(false);
+                        if ok {
+                            self.confirmed_gear = Some(actual);
+                        }
                         if self.shift_log_count < 12 {
                             self.shift_log_count += 1;
                             viper::log!(
-                                "universal-wheel: mt bridge shift_down -> gear={} ok={}",
-                                res.int(0).unwrap_or(0),
-                                res.bool(1).unwrap_or(false)
+                                "universal-wheel: mt bridge shift_down -> gear={actual} ok={ok}"
                             );
                         }
                     }
@@ -466,6 +476,7 @@ impl MtBridgeState {
                         let ok = res.bool(1).unwrap_or(false);
                         if ok || actual == gear {
                             self.h_gate_engaged = true;
+                            self.confirmed_gear = Some(actual);
                         }
                         if self.shift_log_count < 12 {
                             self.shift_log_count += 1;
@@ -515,7 +526,7 @@ mod tests {
     use super::*;
 
     fn out_with(clutch: Option<f32>, buttons: u32) -> DrivingOutputs {
-        DrivingOutputs { steer: None, throttle: None, brake: None, clutch, handbrake: None, buttons }
+        DrivingOutputs { steer: None, steer_physical: None, throttle: None, brake: None, clutch, handbrake: None, buttons }
     }
 
     #[test]

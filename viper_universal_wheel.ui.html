@@ -117,7 +117,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.10</span></h1>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.11-beta.1</span></h1>
       <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
@@ -384,6 +384,23 @@
       </div>
       <div class="row">
         <div class="row-info">
+          <strong>Gear Shift FFB</strong>
+          <span>Crisp tactile FFB kick whenever a gear shift engages (distinct sharp upshift bump &amp; softer downshift pulse; confirms whether a gear passed).</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="ffb_shift_enabled" checked /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Gear Shift FFB Strength</strong>
+          <span>Controls the intensity of upshift &amp; downshift tactile FFB kicks (0%–100%, 70% default).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_shift_pct" min="0" max="100" step="5" value="70" />
+          <span class="val-pill" id="val_ffb_shift_pct">70%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
           <strong>Invert FFB Direction</strong>
           <span>Flip torque sign if your wheelbase pulls away from center instead of self-centering.</span>
         </div>
@@ -501,6 +518,8 @@
     ffb_impact_pct: 100,
     ffb_engine_pct: 0,
     ffb_rpm_vib_pct: 0,
+    ffb_shift_enabled: true,
+    ffb_shift_pct: 70,
     ffb_invert: false,
     nitro_strength_pct: 100,
     hf8_udp_enabled: false,
@@ -663,6 +682,8 @@
     $("ffb_impact_pct").value = String(numVal(m.ffb_impact_pct, DEFAULTS.ffb_impact_pct));
     $("ffb_engine_pct").value = String(numVal(m.ffb_engine_pct, DEFAULTS.ffb_engine_pct));
     $("ffb_rpm_vib_pct").value = String(numVal(m.ffb_rpm_vib_pct, DEFAULTS.ffb_rpm_vib_pct));
+    $("ffb_shift_enabled").checked = boolVal(m.ffb_shift_enabled, DEFAULTS.ffb_shift_enabled);
+    $("ffb_shift_pct").value = String(numVal(m.ffb_shift_pct, DEFAULTS.ffb_shift_pct));
     $("ffb_invert").checked = boolVal(m.ffb_invert, DEFAULTS.ffb_invert);
     $("nitro_strength_pct").value = String(numVal(m.nitro_strength_pct, DEFAULTS.nitro_strength_pct));
     $("hf8_udp_enabled").checked = boolVal(m.hf8_udp_enabled, DEFAULTS.hf8_udp_enabled);
@@ -701,6 +722,7 @@
     $("val_ffb_impact_pct").textContent = $("ffb_impact_pct").value + "%";
     $("val_ffb_engine_pct").textContent = $("ffb_engine_pct").value + "%";
     $("val_ffb_rpm_vib_pct").textContent = $("ffb_rpm_vib_pct").value + "%";
+    $("val_ffb_shift_pct").textContent = $("ffb_shift_pct").value + "%";
     $("val_nitro_strength_pct").textContent = $("nitro_strength_pct").value + "%";
     const hf8On = $("hf8_udp_enabled").checked;
     const hb = $("hf8Badge");
@@ -742,6 +764,8 @@
     m.ffb_impact_pct = Number($("ffb_impact_pct").value);
     m.ffb_engine_pct = Number($("ffb_engine_pct").value);
     m.ffb_rpm_vib_pct = Number($("ffb_rpm_vib_pct").value);
+    m.ffb_shift_enabled = $("ffb_shift_enabled").checked;
+    m.ffb_shift_pct = Number($("ffb_shift_pct").value);
     m.ffb_invert = $("ffb_invert").checked;
     m.nitro_strength_pct = Number($("nitro_strength_pct").value);
     m.hf8_udp_enabled = $("hf8_udp_enabled").checked;
@@ -789,7 +813,7 @@
     "throttle_deadzone_pct", "throttle_linearity_pct", "throttle_invert",
     "brake_deadzone_pct", "brake_linearity_pct", "brake_invert",
     "clutch_deadzone_pct", "clutch_linearity_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert",
-    "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_center_boost_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_engine_pct", "ffb_rpm_vib_pct", "ffb_invert",
+    "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_center_boost_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_engine_pct", "ffb_rpm_vib_pct", "ffb_shift_enabled", "ffb_shift_pct", "ffb_invert",
     "nitro_strength_pct",
     "hf8_udp_enabled", "hf8_udp_ip", "hf8_udp_port", "hf8_udp_intensity_pct"
   ].forEach((id) => {

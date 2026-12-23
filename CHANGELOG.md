@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.10-beta.1
+## v0.1.10
 
 - **New: Opt-In Full-Range Engine FFB (`ffb_engine_pct`, `0%`–`100%`, default `0%`)**:
   - Synthesizes a subtle, realistic engine harmonic oscillation (fundamental + 2nd harmonic) on the DirectInput8 wheelbase whose frequency scales smoothly with live vehicle RPM from idle (~15 Hz) up to redline (~52 Hz), pairing naturally with HF8 Pro seat haptics.

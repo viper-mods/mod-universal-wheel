@@ -1,5 +1,61 @@
 # Changelog
 
+## v0.1.10
+
+- **New: Opt-In Full-Range Engine FFB (`ffb_engine_pct`, `0%`–`100%`, default `0%`)**:
+  - Synthesizes a subtle, realistic engine harmonic oscillation (fundamental + 2nd harmonic) on the DirectInput8 wheelbase whose frequency scales smoothly with live vehicle RPM from idle (~15 Hz) up to redline (~52 Hz), pairing naturally with HF8 Pro seat haptics.
+  - Gated strictly to in-vehicle + engine running via GTA VI 1.0.2.1's native `VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING` (outputs `0.0` when the engine is off or when not driving), and gently damped under high steering/counter-steer torque so it never fights self-aligning torque or drift counter-steer.
+  - Configurable as **Engine FFB** (`0%`–`100%`) in **Force Feedback (FFB)** in-game and **Engine FFB (Live RPM Vibration)** in `viper_universal_wheel.ui.html`, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`.
+
+## v0.1.9
+
+- **Fixed: Clutch-release micro-spike / mechanical pedal end-stop rebound (`worker.rs` + `mt_bridge.rs`)**:
+  - Added a 250 Hz 3-sample median spike filter on the analog clutch axis to suppress 1-sample electrical/potentiometer glitches on fast clutch release.
+  - Added a 65 ms release-rebound lockout in the Direct MT Bridge so mechanical pedal end-stop bounce after releasing the clutch never re-triggers slip or brief clutch disengagement.
+
+## v0.1.8
+
+- **New: Opt-In Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry (Forza Horizon 5 "Data Out" 324-byte, 60 Hz)**:
+  - Broadcasts full 324-byte Forza Horizon 5 "Data Out" UDP packets at 60 Hz (`ws2_32.dll` dynamically loaded via PEB/`LoadLibraryW`, zero static PE imports) to `127.0.0.1:5300` (NLR HFS default Forza Horizon 5 port; IP & port configurable).
+  - Stateful **1:1 wheel-synced `Hf8CueTracker`** sharing the exact same thresholds, left/right directionality, and decay envelopes as the wheel's `FfbEngine`: true centripetal lateral G-force (`-v_fwd * yaw_rate` in Forza's exact coordinate convention), 60–140 ms crash impulses, 55–80 ms directional curb/sidewalk pulses (`SurfaceRumble`, `WheelOnRumbleStrip`, `NormalizedSuspensionTravel`), smooth RPM/gear curve with hysteresis, and zero standstill jitter.
+  - Added **HF8 Pro / HFS Telemetry** submenu in-game (including **Test HF8 Pulse** to verify all 8 zones while parked!) and a dedicated **HF8 Pro / NLR HFS Telemetry (UDP)** card in `viper_universal_wheel.ui.html` (off by default, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`).
+- **New: Opt-In High-RPM / Redline Wheel FFB Vibration (`ffb_rpm_vib_pct`, `0%`–`100%`, default `0%`)**:
+  - Adds a subtle, progressive high-frequency engine harmonic buzz (32–52 Hz) above ~78% RPM ramping smoothly toward redline — completely silent when parked or at low RPM.
+  - Configurable in **Force Feedback (FFB)** in-game (`0%`–`100%`) and `viper_universal_wheel.ui.html`, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`.
+- **Fixed: Wheel FFB telemetry lock-contention race (`worker.rs`)**:
+  - Replaced `SHARED_TELEM.try_with(...).unwrap_or_default()` with `with_spin` + `last_telem` retention so the 250 Hz DirectInput8 FFB worker never resets active wheel envelopes or stops the effect during 60 Hz game-thread telemetry updates, keeping wheel FFB and HF8 Pro 100% locked together.
+
+## v0.1.7
+
+- **New: Refined Collision, Crash & Sidewalk/Curb FFB Jolts (`Impact / Curb FFB` `0%`–`200%`)**:
+  - Upgraded FFB vehicle telemetry sampling from 12.5 Hz (80 ms) to **60 Hz (16 ms)** and integrated GTA VI 1.0.2.1's native `ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING` plus frame-to-frame vehicle-local velocity deltas (`dv_fwd`, `dv_lat`, `dv_vert`) and roll/pitch basis jerk.
+  - **Directional Crash / Collision Impulse (60–140 ms)**: side impacts kick the wheel in the impact direction, head-on crashes deliver a crisp damped jolt, and light barrier/traffic contacts trigger cleanly without false-triggering on hard braking.
+  - **Sidewalk / Curb / Off-Road Bump Jolt (40–80 ms)**: climbing curbs or hitting bumps triggers a quick, speed-scaled directional jolt (using roll jerk to distinguish left vs. right curb strikes) with zero standstill jitter.
+  - Upgraded **Impact / Curb FFB** (`ffb_impact_pct`) to `0%`–`200%` (default `100%`) in both **Tuning & Calibration**, **Force Feedback (FFB)**, and `viper_universal_wheel.ui.html`, persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`.
+
+## v0.1.6
+
+- **New: Configurable Pedal Linearity Curves (`50%`–`250%`, default `100%`)**:
+  - Added independent **Throttle Linearity** (`throttle_linearity_pct`), **Brake Linearity** (`brake_linearity_pct`), and **Clutch Linearity** (`clutch_linearity_pct`) power curves (`x^gamma`, `gamma = pct / 100.0`), applied after deadzone/range normalization and before Direct MT Bridge & game injection.
+  - Lower values (`< 100%`) sharpen initial pedal bite; higher values (`> 100%`) soften initial travel for finer throttle feathering, load-cell brake trail-braking, and clutch bite-point modulation; `100%` is exact linear identity.
+  - Exposed all three in **Tuning & Calibration** in-game (`50%`–`250%` in `10%` steps), persisted in `store.txt`, `%LOCALAPPDATA%` backup, and `mods/viper_universal_wheel.toml`, with matching sliders in `viper_universal_wheel.ui.html`.
+
+## v0.1.5
+
+- **Fixed: In-game wheel, pedal & H-shifter bindings not persisting across restarts and Vodka Launcher updates:**
+  - Fixed a prefix-stripping mismatch in `load_config()` where `viper::Store::with_prefix("wheel.")` stripped `"wheel."` from every key returned from `mods/viper-universal-wheel/store.txt`, causing `Config::load_merged()` to treat `store.txt` as empty on every restart.
+  - Added automatic `<exe_dir>\mods` parent-directory creation before `store.save()` plus an automatic `%LOCALAPPDATA%\VIper\universal-wheel\store.txt` mirror/fallback backup so bindings survive Vodka Launcher updates and runtime switches.
+- **New: FFB Center Boost (`0%`–`200%`)**:
+  - Added **FFB Center Boost** to **Force Feedback (FFB)** in-game (`0%`–`200%` in `20%` steps), `mods/viper_universal_wheel.toml` (`ffb_center_boost_pct`), and `viper_universal_wheel.ui.html`, strengthening near-center & low-speed recentering torque with matched direct-drive damping.
+- **Fixed: Headlights & Camera Switch bindings + New Left / Right Turn Signal bindings**:
+  - Switched **Headlights** directly to GTA VI 1.0.2.1's native `VEHICLE::SET_VEHICLE_LIGHTS` + `VEHICLE::SET_VEHICLE_FULLBEAM` (cycles **Off → Low Beams → High Beams → Off** with zero D-Pad / turn-signal collisions) and corrected `Camera Switch` (`PAD_BIT_VIEW = 1 << 8`).
+  - Added **Left Turn Signal** (`btn_signal_left`) and **Right Turn Signal** (`btn_signal_right`) bindings powered by `VEHICLE::SET_VEHICLE_INDICATOR_LIGHTS` with authentic blinker-stalk cancel logic.
+- **New: Radio (`btn_radio`) & Race-Safe Progressive Nitro / Boost (`btn_nitro`)**:
+  - Added **Radio (Tap/Wheel)** (`INPUT_VEH_RADIO_WHEEL` resolved via `ACTION_HASH_TABLE`, zero pad conflicts).
+  - Added **Nitro / Boost** button binding + configurable **Nitro / Boost Strength** (`25%`–`200%`) with 60 Hz progressive forward acceleration, 3.5 s tank / 6 s auto-recharge, and safe top-speed taper.
+- **Fixed: Occasional clutch-to-gear delay / missed H-shifter gear pass with Manual Transmission**:
+  - Upgraded Direct MT Bridge to level-triggered continuous synchromesh retry (`40 ms` cadence whenever clutch is past `45%` and gate is unengaged), same-tick `SetClutch` freshness before every shift, `16 ms` Neutral debounce, and `80 ms` clutch heartbeat.
+
 ## v0.1.4
 
 - **Fixed: Direct Manual Transmission Bridge disabled by old `MT Paddle Preset = Off` configs:**

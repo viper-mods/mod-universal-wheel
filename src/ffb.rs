@@ -30,6 +30,11 @@ pub const DI_FFNOMINALMAX: i32 = 10_000;
 /// Duration of the in-menu `Test FFB Pulse` waveform (milliseconds).
 pub const TEST_PULSE_MS: u64 = 900;
 
+/// Gear shift FFB event kind transmitted in [`Telemetry::shift_kind`].
+pub const SHIFT_NONE: u8 = 0;
+pub const SHIFT_UP: u8 = 1;
+pub const SHIFT_DOWN: u8 = 2;
+
 /// Live vehicle telemetry sampled on the game thread and consumed by the background FFB loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Telemetry {
@@ -51,8 +56,22 @@ pub struct Telemetry {
     pub dv_lat: f32,
     /// Change in vertical velocity since previous telemetry sample (m/s).
     pub dv_vert: f32,
+    /// Frame-to-frame vehicle roll tilt delta `(up - prev_up) · right` (curb/sidewalk climb cue).
+    pub d_roll: f32,
+    /// Frame-to-frame vehicle pitch tilt delta `(up - prev_up) · fwd` (bump/curb nose kick cue).
+    pub d_pitch: f32,
+    /// True when RAGE `ENTITY::HAS_ENTITY_COLLIDED_WITH_ANYTHING` reports contact this tick.
+    pub collided: bool,
     /// True when vehicle appears airborne / unloaded off ground.
     pub airborne: bool,
+    /// True when the vehicle's engine is actively running (`VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING`).
+    pub engine_running: bool,
+    /// Normalized engine RPM (`0.0..=1.0`, `1.0` = redline) for Engine FFB & High-RPM vibration.
+    pub rpm_norm: f32,
+    /// Latest confirmed gear shift kind (`SHIFT_NONE`, `SHIFT_UP`, `SHIFT_DOWN`).
+    pub shift_kind: u8,
+    /// Monotonic counter incremented ONLY on genuine confirmed gear transitions.
+    pub shift_seq: u32,
     /// Monotonic counter incremented on each fresh game-thread telemetry sample.
     pub seq: u32,
 }
@@ -63,8 +82,13 @@ pub struct FfbSettings {
     pub enabled: bool,
     pub strength_pct: u8,
     pub centering_pct: u8,
+    pub center_boost_pct: u16,
     pub rumble_pct: u8,
-    pub impact_pct: u8,
+    pub impact_pct: u16,
+    pub engine_pct: u8,
+    pub rpm_vib_pct: u8,
+    pub shift_enabled: bool,
+    pub shift_pct: u8,
     pub invert: bool,
 }
 
@@ -74,8 +98,13 @@ impl FfbSettings {
             enabled: cfg.ffb_enabled,
             strength_pct: cfg.ffb_strength_pct.min(100),
             centering_pct: cfg.ffb_centering_pct.min(100),
+            center_boost_pct: cfg.ffb_center_boost_pct.min(200),
             rumble_pct: cfg.ffb_rumble_pct.min(100),
-            impact_pct: cfg.ffb_impact_pct.min(100),
+            impact_pct: cfg.ffb_impact_pct.min(200),
+            engine_pct: cfg.ffb_engine_pct.min(100),
+            rpm_vib_pct: cfg.ffb_rpm_vib_pct.min(100),
+            shift_enabled: cfg.ffb_shift_enabled,
+            shift_pct: cfg.ffb_shift_pct.min(100),
             invert: cfg.ffb_invert,
         }
     }
@@ -92,6 +121,9 @@ pub struct FfbOutput {
     pub damper: f32,
     pub rumble: f32,
     pub impact: f32,
+    pub engine_ffb: f32,
+    pub rpm_vib: f32,
+    pub shift_ffb: f32,
     /// True if effect should be running; false if effect should be zeroed & stopped.
     pub active: bool,
 }
@@ -102,10 +134,25 @@ pub struct FfbEngine {
     wheel_vel: f32,
     rumble_phase: f32,
     rumble_env: f32,
+    engine_phase: f32,
+    rpm_phase: f32,
     impact_amp: f32,
     impact_sign: f32,
     impact_elapsed_s: f32,
+    impact_decay_rate: f32,
     impact_alt: bool,
+    curb_amp: f32,
+    curb_sign: f32,
+    curb_elapsed_s: f32,
+    curb_alt: bool,
+    last_shift_seq: u32,
+    shift_amp: f32,
+    shift_elapsed_s: f32,
+    shift_dur_s: f32,
+    shift_freq_hz: f32,
+    shift_decay_rate: f32,
+    shift_sign: f32,
+    shift_alt: bool,
     last_telem_seq: u32,
     smoothed_force: f32,
     test_pulse_remaining_s: f32,
@@ -125,10 +172,25 @@ impl FfbEngine {
             wheel_vel: 0.0,
             rumble_phase: 0.0,
             rumble_env: 0.0,
+            engine_phase: 0.0,
+            rpm_phase: 0.0,
             impact_amp: 0.0,
             impact_sign: 1.0,
             impact_elapsed_s: 10.0,
+            impact_decay_rate: 12.0,
             impact_alt: false,
+            curb_amp: 0.0,
+            curb_sign: 1.0,
+            curb_elapsed_s: 10.0,
+            curb_alt: false,
+            last_shift_seq: 0,
+            shift_amp: 0.0,
+            shift_elapsed_s: 10.0,
+            shift_dur_s: 0.05,
+            shift_freq_hz: 22.0,
+            shift_decay_rate: 30.0,
+            shift_sign: 1.0,
+            shift_alt: false,
             last_telem_seq: 0,
             smoothed_force: 0.0,
             test_pulse_remaining_s: 0.0,
@@ -141,6 +203,10 @@ impl FfbEngine {
         self.rumble_env = 0.0;
         self.impact_amp = 0.0;
         self.impact_elapsed_s = 10.0;
+        self.curb_amp = 0.0;
+        self.curb_elapsed_s = 10.0;
+        self.shift_amp = 0.0;
+        self.shift_elapsed_s = 10.0;
         self.smoothed_force = 0.0;
     }
 
@@ -201,6 +267,7 @@ impl FfbEngine {
 
         // Hard safety gate: never output force when disabled, zero strength, or not actively driving.
         if !cfg.enabled || master <= 0.001 || !telem.driving {
+            self.last_shift_seq = telem.shift_seq;
             self.reset();
             return FfbOutput::default();
         }
@@ -210,51 +277,138 @@ impl FfbEngine {
         let lat = if telem.lat_speed_ms.is_finite() { telem.lat_speed_ms } else { 0.0 };
         let vert = if telem.vert_speed_ms.is_finite() { telem.vert_speed_ms } else { 0.0 };
 
-        // Process fresh game-thread telemetry for impact detection & suspension rumble envelope.
+        // Process fresh game-thread telemetry for impact detection, curb/sidewalk jolts & rumble.
         if telem.seq != self.last_telem_seq {
             self.last_telem_seq = telem.seq;
             let dv_f = if telem.dv_fwd.is_finite() { telem.dv_fwd } else { 0.0 };
             let dv_l = if telem.dv_lat.is_finite() { telem.dv_lat } else { 0.0 };
             let dv_v = if telem.dv_vert.is_finite() { telem.dv_vert } else { 0.0 };
+            let d_roll = if telem.d_roll.is_finite() { telem.d_roll } else { 0.0 };
+            let d_pitch = if telem.d_pitch.is_finite() { telem.d_pitch } else { 0.0 };
 
             let horiz_dv = sqrt_f32(dv_f * dv_f + dv_l * dv_l);
             let vert_dv = dv_v.abs();
+            let roll_jerk = d_roll.abs();
+            let pitch_jerk = d_pitch.abs();
 
-            // Suspension / curb / off-road bump activity (ignoring tiny noise).
-            let bump_energy = ((vert_dv - 0.30).max(0.0) * 0.55 + (vert.abs() - 0.6).max(0.0) * 0.14)
-                .clamp(0.0, 1.0);
-            self.rumble_env = self.rumble_env.max(bump_energy);
+            // Suspension / curb / off-road bump activity (ignoring tiny noise & standstill).
+            if speed > 1.2 {
+                let bump_energy = ((vert_dv - 0.25).max(0.0) * 0.65
+                    + (roll_jerk - 0.012).max(0.0) * 6.0
+                    + (vert.abs() - 0.55).max(0.0) * 0.14)
+                    .clamp(0.0, 1.0);
+                self.rumble_env = self.rumble_env.max(bump_energy);
+            }
 
-            // Real collision / hard landing impact detection.
-            let impact_sev = if horiz_dv > 3.5 {
-                ((horiz_dv - 3.5) / 14.0).clamp(0.0, 1.0)
-            } else if vert_dv > 4.2 {
-                ((vert_dv - 4.2) / 12.0).clamp(0.0, 0.85)
+            // 1. Collision / Crash Impulse (directional 60-140 ms decaying wheel kick).
+            //    Combines sudden horizontal/vertical velocity deltas with RAGE's
+            //    `HAS_ENTITY_COLLIDED_WITH_ANYTHING` flag (never false-triggers on standstill).
+            let dv_impact = if horiz_dv > 1.6 {
+                ((horiz_dv - 1.35) / 7.5).clamp(0.0, 1.0)
+            } else if vert_dv > 3.0 {
+                ((vert_dv - 2.8) / 8.5).clamp(0.0, 0.90)
             } else {
                 0.0
             };
-            if impact_sev > 0.02 && impact_sev >= self.impact_amp * 0.5 {
+            let contact_impact = if telem.collided
+                && (horiz_dv > 1.2 || (speed > 1.2 && (horiz_dv > 0.70 || vert_dv > 0.55 || speed > 3.0)))
+            {
+                (0.22 + ((horiz_dv.max(vert_dv) - 0.45).max(0.0) / 5.5)).clamp(0.22, 1.0)
+            } else {
+                0.0
+            };
+            let impact_sev = dv_impact.max(contact_impact);
+            if impact_sev > 0.02 && (impact_sev >= self.impact_amp * 0.45 || self.impact_elapsed_s > 0.06) {
                 self.impact_amp = impact_sev;
                 self.impact_elapsed_s = 0.0;
-                if dv_l.abs() > 1.2 {
+                // Faster decay (~70 ms) on light taps, heavier ring (~135 ms) on major crashes.
+                self.impact_decay_rate = 16.5 - 6.5 * impact_sev;
+                if dv_l.abs() > 0.35 {
                     self.impact_sign = if dv_l >= 0.0 { 1.0 } else { -1.0 };
+                } else if roll_jerk > 0.012 {
+                    self.impact_sign = if d_roll >= 0.0 { 1.0 } else { -1.0 };
                 } else {
                     self.impact_alt = !self.impact_alt;
                     self.impact_sign = if self.impact_alt { 1.0 } else { -1.0 };
                 }
             }
+
+            // 2. Curb / Sidewalk / Off-Road Bump Jolt (crisp 40-80 ms speed-scaled pulse).
+            //    Strictly gated on `speed > 1.2 m/s` so standing still NEVER jitters!
+            if speed > 1.2 && !telem.airborne && !telem.is_boat {
+                let v_sev = ((vert_dv - 0.42) / 2.2).clamp(0.0, 1.0);
+                let r_sev = ((roll_jerk - 0.016) / 0.065).clamp(0.0, 0.85);
+                let p_sev = ((pitch_jerk - 0.022) / 0.085).clamp(0.0, 0.75);
+                let raw_curb = v_sev.max(r_sev).max(p_sev);
+                if raw_curb > 0.02 {
+                    let spd_scale = ((speed - 1.2) / 4.5).clamp(0.25, 1.0);
+                    let curb_sev = (raw_curb * spd_scale).clamp(0.0, 0.85);
+                    if curb_sev >= self.curb_amp * 0.45 || self.curb_elapsed_s > 0.045 {
+                        self.curb_amp = curb_sev;
+                        self.curb_elapsed_s = 0.0;
+                        if roll_jerk > 0.008 {
+                            self.curb_sign = if d_roll >= 0.0 { 1.0 } else { -1.0 };
+                        } else if dv_l.abs() > 0.25 {
+                            self.curb_sign = if dv_l >= 0.0 { 1.0 } else { -1.0 };
+                        } else {
+                            self.curb_alt = !self.curb_alt;
+                            self.curb_sign = if self.curb_alt { 1.0 } else { -1.0 };
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Confirmed Gear Shift Tactile Impulse (48 ms sharp upshift / 65 ms softer downshift).
+        if telem.shift_seq != self.last_shift_seq {
+            self.last_shift_seq = telem.shift_seq;
+            if cfg.shift_enabled && cfg.shift_pct > 0 && telem.engine_running && !telem.is_boat {
+                match telem.shift_kind {
+                    SHIFT_UP => {
+                        self.shift_alt = !self.shift_alt;
+                        self.shift_sign = if self.shift_alt { 1.0 } else { -1.0 };
+                        self.shift_amp = 0.36;
+                        self.shift_dur_s = 0.048;
+                        self.shift_freq_hz = 22.0;
+                        self.shift_decay_rate = 30.0;
+                        self.shift_elapsed_s = 0.0;
+                    }
+                    SHIFT_DOWN => {
+                        self.shift_alt = !self.shift_alt;
+                        self.shift_sign = if self.shift_alt { 1.0 } else { -1.0 };
+                        self.shift_amp = 0.25;
+                        self.shift_dur_s = 0.065;
+                        self.shift_freq_hz = 16.0;
+                        self.shift_decay_rate = 22.0;
+                        self.shift_elapsed_s = 0.0;
+                    }
+                    _ => {}
+                }
+            }
         }
 
         let center_gain = cfg.centering_pct as f32 / 100.0;
+        let center_boost = (cfg.center_boost_pct as f32 / 100.0).clamp(0.0, 2.0);
         let rumble_gain = cfg.rumble_pct as f32 / 100.0;
-        let impact_gain = cfg.impact_pct as f32 / 100.0;
+        let impact_gain = (cfg.impact_pct as f32 / 100.0).clamp(0.0, 2.0);
         let air_scale = if telem.airborne { 0.08 } else { 1.0 };
         let boat_scale = if telem.is_boat { 0.55 } else { 1.0 };
 
-        // 1. Speed-sensitive Self-Aligning & Centering Torque.
+        // 1. Speed-sensitive Self-Aligning & Centering Torque (+ optional FFB Center Boost).
         //    Pulls opposite `wheel` (`-wheel`) with soft pneumatic-trail saturation.
-        let centering = if speed < 0.6 {
+        //    When `center_boost == 0.0`, this reduces identically to the baseline centering curve.
+        let trail_slope = 1.45 + center_boost * 1.1;
+        let boost_gain = 1.0 + center_boost * 0.75;
+        let centering = if center_gain <= 0.001 {
             0.0
+        } else if speed < 0.6 {
+            if center_boost > 0.0 {
+                let trail = soft_sat(wheel * trail_slope);
+                (-trail * (0.12 * center_boost) * center_gain * air_scale * boat_scale)
+                    .clamp(-0.95, 0.95)
+            } else {
+                0.0
+            }
         } else {
             let speed_ramp = if fwd >= 0.0 {
                 // Smooth rise up to 14 m/s (~50 km/h), mild highway weight growth up to 1.22x.
@@ -265,8 +419,14 @@ impl FfbEngine {
                 // Gentle reverse centering so backing up doesn't snap.
                 ((-fwd) / 10.0).clamp(0.0, 1.0) * 0.35
             };
-            let trail = soft_sat(wheel * 1.45);
-            -trail * speed_ramp * 0.62 * center_gain * air_scale * boat_scale
+            let eff_ramp = if center_boost > 0.0 {
+                speed_ramp + (0.28 * center_boost) * (1.0 - speed_ramp.min(1.0))
+            } else {
+                speed_ramp
+            };
+            let trail = soft_sat(wheel * trail_slope);
+            (-trail * eff_ramp * 0.62 * boost_gain * center_gain * air_scale * boat_scale)
+                .clamp(-0.95, 0.95)
         };
 
         // 2. Lateral G / Drift Counter-Steer Pull.
@@ -281,8 +441,11 @@ impl FfbEngine {
         };
 
         // 3. Procedural Steering Velocity Damper (prevents DD oscillation, gives light static tire feel).
-        let damp_k = if speed < 0.8 { 0.05 } else { 0.10 + (speed / 30.0).clamp(0.0, 0.08) };
-        let damper = (-self.wheel_vel * damp_k * (0.4 + 0.6 * center_gain)).clamp(-0.25, 0.25);
+        //    Scales gently with `center_boost` so high recentering boost stays rock-steady on DD bases.
+        let damp_k = (if speed < 0.8 { 0.05 } else { 0.10 + (speed / 30.0).clamp(0.0, 0.08) })
+            + 0.045 * center_boost;
+        let damp_lim = if center_boost > 0.0 { 0.32 } else { 0.25 };
+        let damper = (-self.wheel_vel * damp_k * (0.4 + 0.6 * center_gain)).clamp(-damp_lim, damp_lim);
 
         // 4. Road Surface / Off-Road / Curb Rumble.
         self.rumble_env *= exp_neg_f32(dt * 6.5);
@@ -305,30 +468,113 @@ impl FfbEngine {
             0.0
         };
 
-        // 5. Collision & Impact Jolt Impulse.
-        let impact = if self.impact_amp > 0.005 && impact_gain > 0.0 {
+        // 5. Collision & Curb / Sidewalk Impact Jolts (scaled by `Impact / Curb FFB` 0%..200%).
+        let crash_force = if self.impact_amp > 0.005 && impact_gain > 0.0 {
             let t = self.impact_elapsed_s;
             self.impact_elapsed_s += dt;
-            let decay = exp_neg_f32(t * 7.5);
-            if decay < 0.02 {
+            let decay = exp_neg_f32(t * self.impact_decay_rate);
+            if decay < 0.02 || t > 0.22 {
                 self.impact_amp = 0.0;
                 0.0
             } else {
-                // 10 Hz damped mechanical wheel kick starting right at peak (`cos(0) = 1.0`).
-                let osc = cos_f32(t * 10.0 * 2.0 * core::f32::consts::PI);
-                (self.impact_sign * self.impact_amp * decay * osc * 0.85 * impact_gain)
-                    .clamp(-0.85, 0.85)
+                // 11 Hz damped mechanical wheel kick starting right at peak (`cos(0) = 1.0`).
+                let osc = cos_f32(t * 11.0 * 2.0 * core::f32::consts::PI);
+                self.impact_sign * self.impact_amp * decay * osc * 0.78 * impact_gain
             }
         } else {
             0.0
         };
+        let curb_force = if self.curb_amp > 0.005 && impact_gain > 0.0 && speed > 1.0 {
+            let t = self.curb_elapsed_s;
+            self.curb_elapsed_s += dt;
+            let decay = exp_neg_f32(t * 28.0);
+            if decay < 0.03 || t > 0.12 {
+                self.curb_amp = 0.0;
+                0.0
+            } else {
+                // Crisp 40-80 ms 18 Hz sidewalk/curb tug pulse.
+                let osc = cos_f32(t * 18.0 * 2.0 * core::f32::consts::PI);
+                self.curb_sign * self.curb_amp * decay * osc * 0.46 * impact_gain
+            }
+        } else {
+            if speed <= 1.0 {
+                self.curb_amp = 0.0;
+            }
+            0.0
+        };
+        let impact = (crash_force + curb_force).clamp(-0.95, 0.95);
 
-        // Smooth base torque gently (keeps DD feel silky) while keeping impacts & rumble crisp.
+        // 6. Opt-in Full-Range Engine RPM Harmonic FFB (GTA V MT / sim-racing pattern).
+        //    Synthesizes a subtle fundamental + 2nd-harmonic firing oscillation whose frequency
+        //    scales smoothly from idle (~15 Hz) up to redline (~52 Hz), gated strictly to
+        //    in-vehicle + engine running, and gently damped under high steering torque so it
+        //    never fights self-aligning centering or drift counter-steer.
+        let engine_gain = (cfg.engine_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let rpm_n = if telem.rpm_norm.is_finite() { telem.rpm_norm.clamp(0.0, 1.0) } else { 0.0 };
+        let base_steering_torque = (centering + counter_steer).abs();
+        let engine_ffb = if engine_gain > 0.0 && telem.engine_running && rpm_n > 0.01 {
+            let rpm_span = ((rpm_n - 0.10) / 0.90).clamp(0.0, 1.0);
+            let freq_hz = 15.0 + rpm_span * 37.0; // ~15 Hz idle -> ~52 Hz redline
+            self.engine_phase += dt * freq_hz * 2.0 * core::f32::consts::PI;
+            if self.engine_phase > 628.3185 {
+                self.engine_phase -= 628.3185;
+            }
+            let wave = sin_f32(self.engine_phase) * 0.72 + sin_f32(self.engine_phase * 2.0) * 0.28;
+            let torque_duck = 1.0 - (base_steering_torque * 0.65).clamp(0.0, 0.55);
+            let amp = (0.28 + 0.72 * rpm_span) * 0.14 * engine_gain * torque_duck;
+            (wave * amp).clamp(-0.16, 0.16)
+        } else {
+            0.0
+        };
+
+        // 7. Opt-in High-RPM / Redline Engine Harmonic Vibration (silent when parked, engine off, or <= 78% RPM).
+        let rpm_gain = (cfg.rpm_vib_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let rpm_vib = if rpm_gain > 0.0 && telem.engine_running && speed > 1.0 && rpm_n > 0.78 {
+            let over = ((rpm_n - 0.78) / 0.22).clamp(0.0, 1.0);
+            let freq_hz = 32.0 + over * 20.0; // 32 Hz -> 52 Hz crisp redline buzz
+            self.rpm_phase += dt * freq_hz * 2.0 * core::f32::consts::PI;
+            if self.rpm_phase > 628.3185 {
+                self.rpm_phase -= 628.3185;
+            }
+            let wave = sin_f32(self.rpm_phase) * 0.75 + sin_f32(self.rpm_phase * 2.0) * 0.25;
+            // Progressive ramp (smooth entry at 78%, crisp redline warning at 100%).
+            let amp = (0.25 * over + 0.75 * over * over) * 0.18 * rpm_gain;
+            (wave * amp).clamp(-0.20, 0.20)
+        } else {
+            0.0
+        };
+
+        // 8. Gear Shift FFB Tactile Impulse (crisp zero-bias biphasic kick that layers cleanly
+        //    on top of driving FFB without pulling steering off-line).
+        let shift_gain = if cfg.shift_enabled {
+            (cfg.shift_pct as f32 / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let shift_ffb = if self.shift_amp > 0.005 && shift_gain > 0.0 && telem.engine_running && !telem.is_boat {
+            let t = self.shift_elapsed_s + dt * 0.5;
+            self.shift_elapsed_s += dt;
+            if self.shift_elapsed_s > self.shift_dur_s + 0.008 {
+                self.shift_amp = 0.0;
+                0.0
+            } else {
+                let decay = exp_neg_f32(t * self.shift_decay_rate);
+                let wave = sin_f32(t * self.shift_freq_hz * 2.0 * core::f32::consts::PI);
+                (self.shift_sign * self.shift_amp * decay * wave * shift_gain).clamp(-0.45, 0.45)
+            }
+        } else {
+            if !cfg.shift_enabled || shift_gain <= 0.0 {
+                self.shift_amp = 0.0;
+            }
+            0.0
+        };
+
+        // Smooth base torque gently (keeps DD feel silky) while keeping impacts, rumble, shift & engine crisp.
         let base = centering + counter_steer + damper;
         let smooth_alpha = (dt * 35.0).clamp(0.12, 0.75);
         self.smoothed_force += (base - self.smoothed_force) * smooth_alpha;
 
-        let mut total = (self.smoothed_force + rumble + impact) * master;
+        let mut total = (self.smoothed_force + rumble + impact + engine_ffb + rpm_vib + shift_ffb) * master;
         if !total.is_finite() {
             total = 0.0;
         }
@@ -344,6 +590,9 @@ impl FfbEngine {
             damper,
             rumble,
             impact,
+            engine_ffb,
+            rpm_vib,
+            shift_ffb,
             active: true,
         }
     }
@@ -516,13 +765,18 @@ pub fn status_summary() -> String {
 /// Formats a diagnostic line for `Log Full Device & Axis Snapshot`.
 pub fn diagnostic_line(cfg: &Config) -> String {
     format!(
-        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% rmb={}% imp={}% inv={} mag={} updates={}",
+        "universal-wheel: ffb status=\"{}\" enabled={} str={}% ctr={}% boost={}% rmb={}% imp={}% eng={}% rpm={}% shift={}/{}% inv={} mag={} updates={}",
         status_text(),
         cfg.ffb_enabled,
         cfg.ffb_strength_pct,
         cfg.ffb_centering_pct,
+        cfg.ffb_center_boost_pct,
         cfg.ffb_rumble_pct,
         cfg.ffb_impact_pct,
+        cfg.ffb_engine_pct,
+        cfg.ffb_rpm_vib_pct,
+        cfg.ffb_shift_enabled,
+        cfg.ffb_shift_pct,
         cfg.ffb_invert,
         LAST_MAG.load(Relaxed),
         UPDATE_COUNT.load(Relaxed),
@@ -1498,8 +1752,13 @@ mod tests {
             enabled: true,
             strength_pct: 100,
             centering_pct: 100,
+            center_boost_pct: 0,
             rumble_pct: 100,
             impact_pct: 100,
+            engine_pct: 0,
+            rpm_vib_pct: 0,
+            shift_enabled: true,
+            shift_pct: 70,
             invert: false,
         }
     }
@@ -1515,7 +1774,14 @@ mod tests {
             dv_fwd: 0.0,
             dv_lat: 0.0,
             dv_vert: 0.0,
+            d_roll: 0.0,
+            d_pitch: 0.0,
+            collided: false,
             airborne: false,
+            engine_running: true,
+            rpm_norm: 0.0,
+            shift_kind: SHIFT_NONE,
+            shift_seq: 0,
             seq,
         }
     }
@@ -1652,7 +1918,14 @@ mod tests {
             dv_fwd: f32::NAN,
             dv_lat: f32::NAN,
             dv_vert: f32::NAN,
+            d_roll: f32::NAN,
+            d_pitch: f32::NAN,
+            collided: true,
             airborne: false,
+            engine_running: true,
+            rpm_norm: f32::NAN,
+            shift_kind: SHIFT_NONE,
+            shift_seq: 0,
             seq: 2,
         };
         let safe = eng.step(cfg, &nan_telem, f32::NAN, f32::NAN);
@@ -1686,5 +1959,303 @@ mod tests {
         assert!(!eng.test_pulse_active());
         assert_eq!(last.magnitude, 0);
         assert!(!last.active);
+    }
+
+    #[test]
+    fn center_boost_strengthens_low_speed_and_near_center_recentering_safely() {
+        let mut eng_base = FfbEngine::new();
+        let mut eng_boost = FfbEngine::new();
+        let mut cfg_base = default_ffb();
+        cfg_base.rumble_pct = 0;
+        cfg_base.impact_pct = 0;
+        cfg_base.center_boost_pct = 0;
+
+        let mut cfg_boost = cfg_base;
+        cfg_boost.center_boost_pct = 100;
+
+        // Low-speed city turn (4 m/s, 25% right turn): boosted centering should pull noticeably stronger left.
+        let mut base_out = FfbOutput::default();
+        let mut boost_out = FfbOutput::default();
+        for i in 1..=20 {
+            base_out = eng_base.step(cfg_base, &road_telem(4.0, 0.0, i), 0.25, 0.016);
+            boost_out = eng_boost.step(cfg_boost, &road_telem(4.0, 0.0, i), 0.25, 0.016);
+        }
+        assert!(base_out.centering < 0.0);
+        assert!(
+            boost_out.centering < base_out.centering * 2.0,
+            "100% center boost should strongly increase low-speed near-center pull: base={}, boost={}",
+            base_out.centering,
+            boost_out.centering
+        );
+        assert!(boost_out.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // Max boost (200%) at highway speed and full lock stays safely within DirectInput bounds.
+        let mut cfg_max = cfg_boost;
+        cfg_max.center_boost_pct = 200;
+        let mut eng_max = FfbEngine::new();
+        let max_out = eng_max.step(cfg_max, &road_telem(35.0, 0.0, 1), 1.0, 0.016);
+        assert!(max_out.centering.abs() <= 0.9501);
+        assert!(max_out.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // Centering = 0% disables centering even when center_boost > 0%.
+        let mut cfg_zero = cfg_max;
+        cfg_zero.centering_pct = 0;
+        let zero_out = eng_max.step(cfg_zero, &road_telem(15.0, 0.0, 2), 0.6, 0.016);
+        assert_eq!(zero_out.centering, 0.0);
+    }
+
+    #[test]
+    fn crash_impulse_is_directional_decays_cleanly_and_scales_0_to_200_pct() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+
+        // Rightward lateral shock -> positive kick; leftward lateral shock -> negative kick.
+        let mut eng_r = FfbEngine::new();
+        let mut eng_l = FfbEngine::new();
+        let mut hit_r = road_telem(12.0, 0.0, 1);
+        hit_r.dv_fwd = -4.0;
+        hit_r.dv_lat = 3.5;
+        let mut hit_l = road_telem(12.0, 0.0, 1);
+        hit_l.dv_fwd = -4.0;
+        hit_l.dv_lat = -3.5;
+
+        let out_r = eng_r.step(cfg, &hit_r, 0.0, 0.016);
+        let out_l = eng_l.step(cfg, &hit_l, 0.0, 0.016);
+        assert!(out_r.impact > 0.25, "expected positive right-side kick: {:?}", out_r);
+        assert!(out_l.impact < -0.25, "expected negative left-side kick: {:?}", out_l);
+        assert!((out_r.impact + out_l.impact).abs() < 0.01);
+
+        // 0% Impact / Curb FFB disables jolts; 200% amplifies and stays clamped within DI bounds.
+        let mut eng_0 = FfbEngine::new();
+        let mut cfg_0 = cfg;
+        cfg_0.impact_pct = 0;
+        assert_eq!(eng_0.step(cfg_0, &hit_r, 0.0, 0.016).impact, 0.0);
+
+        let mut eng_200 = FfbEngine::new();
+        let mut cfg_200 = cfg;
+        cfg_200.impact_pct = 200;
+        let out_200 = eng_200.step(cfg_200, &hit_r, 0.0, 0.016);
+        assert!(out_200.impact > out_r.impact, "200% should amplify impact: {} vs {}", out_200.impact, out_r.impact);
+        assert!(out_200.impact.abs() <= 0.9501);
+        assert!(out_200.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // RAGE `collided` flag catches grazing side-swipe even with moderate dv.
+        let mut eng_c = FfbEngine::new();
+        let mut graze = road_telem(10.0, 0.0, 1);
+        graze.collided = true;
+        graze.dv_lat = 0.9;
+        let out_c = eng_c.step(cfg, &graze, 0.0, 0.016);
+        assert!(out_c.impact > 0.15, "collided flag should trigger tactile jolt: {:?}", out_c);
+    }
+
+    #[test]
+    fn curb_sidewalk_bump_triggers_when_moving_and_is_silent_at_standstill() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 100;
+
+        // Standstill safety: vertical jitter or collided=true with zero speed/dv NEVER jolts.
+        let mut eng_still = FfbEngine::new();
+        let mut still = road_telem(0.0, 0.0, 1);
+        still.dv_vert = 1.4;
+        still.d_roll = 0.04;
+        still.collided = true;
+        let out_still = eng_still.step(cfg, &still, 0.0, 0.016);
+        assert_eq!(out_still.impact, 0.0, "standstill must never jitter on curb/bump noise: {:?}", out_still);
+
+        // Climbing a sidewalk curb at 10 m/s (`dv_vert = 1.3 m/s`, right wheel up -> `d_roll < 0`).
+        let mut eng = FfbEngine::new();
+        let mut curb = road_telem(10.0, 0.0, 1);
+        curb.dv_vert = 1.3;
+        curb.d_roll = -0.03;
+        let hit = eng.step(cfg, &curb, 0.0, 0.016);
+        assert!(hit.impact < -0.10, "expected crisp negative curb jolt: {:?}", hit);
+        assert!(hit.magnitude.abs() <= DI_FFNOMINALMAX);
+
+        // Crisp 40-80 ms curb pulse decays cleanly within ~120 ms.
+        let mut last = hit;
+        for i in 2..=10 {
+            last = eng.step(cfg, &road_telem(10.0, 0.0, i), 0.0, 0.016);
+        }
+        assert!(last.impact.abs() < 0.03, "curb bump jolt should decay crisply: {:?}", last);
+    }
+
+    #[test]
+    fn high_rpm_redline_vibration_ramps_above_78_pct_and_is_silent_when_parked_or_low_rpm() {
+        let mut eng = FfbEngine::new();
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+        cfg.rpm_vib_pct = 100;
+
+        // Parked (speed = 0) at 95% RPM -> completely silent.
+        let mut parked_rev = road_telem(0.0, 0.0, 1);
+        parked_rev.rpm_norm = 0.95;
+        assert_eq!(eng.step(cfg, &parked_rev, 0.0, 0.016).rpm_vib, 0.0);
+
+        // Moving at low/mid RPM (<= 78%) -> completely silent.
+        let mut low_rpm = road_telem(18.0, 0.0, 2);
+        low_rpm.rpm_norm = 0.72;
+        assert_eq!(eng.step(cfg, &low_rpm, 0.0, 0.016).rpm_vib, 0.0);
+
+        // Opt-in 0% setting at redline -> completely silent.
+        let mut cfg_off = cfg;
+        cfg_off.rpm_vib_pct = 0;
+        let mut redline = road_telem(25.0, 0.0, 3);
+        redline.rpm_norm = 0.98;
+        assert_eq!(eng.step(cfg_off, &redline, 0.0, 0.016).rpm_vib, 0.0);
+
+        // Moving at redline with rpm_vib_pct = 100% -> crisp periodic buzz safely bounded.
+        let mut peak = 0.0f32;
+        for i in 4..=20 {
+            let mut t = road_telem(25.0, 0.0, i);
+            t.rpm_norm = 0.98;
+            let out = eng.step(cfg, &t, 0.0, 0.008);
+            peak = peak.max(out.rpm_vib.abs());
+            assert!(out.rpm_vib.abs() <= 0.2001);
+            assert!(out.magnitude.abs() <= DI_FFNOMINALMAX);
+        }
+        assert!(peak > 0.08, "expected tactile high-RPM buzz near redline: peak={peak}");
+    }
+
+    #[test]
+    fn engine_ffb_scales_frequency_and_amplitude_with_rpm_and_zeros_when_engine_off() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+        cfg.engine_pct = 100;
+
+        // 1. Engine off -> strictly 0.0 even with non-zero rpm_norm and 100% engine_pct.
+        let mut eng_off = FfbEngine::new();
+        let mut off_t = road_telem(12.0, 0.0, 1);
+        off_t.engine_running = false;
+        off_t.rpm_norm = 0.75;
+        let out_off = eng_off.step(cfg, &off_t, 0.0, 0.004);
+        assert_eq!(out_off.engine_ffb, 0.0, "engine_ffb must be 0.0 when engine is off");
+
+        // 2. Engine FFB gain = 0% -> strictly 0.0.
+        let mut cfg_zero = cfg;
+        cfg_zero.engine_pct = 0;
+        let mut running_t = road_telem(0.0, 0.0, 2);
+        running_t.rpm_norm = 0.50;
+        assert_eq!(eng_off.step(cfg_zero, &running_t, 0.0, 0.004).engine_ffb, 0.0);
+
+        // 3. Not driving -> strictly 0.0.
+        let mut not_driving = running_t;
+        not_driving.driving = false;
+        assert_eq!(eng_off.step(cfg, &not_driving, 0.0, 0.004).engine_ffb, 0.0);
+
+        // 4. Idle (rpm_norm = 0.12, parked) vs Redline (rpm_norm = 0.98) over 0.5 s at 250 Hz:
+        //    - Both produce bounded periodic harmonic oscillation.
+        //    - Redline has higher frequency (more zero crossings) and higher peak amplitude than idle.
+        let sample_run = |rpm_norm: f32, engine_pct: u8, centering_pct: u8, speed: f32, wheel: f32| -> (f32, u32) {
+            let mut eng = FfbEngine::new();
+            let mut c = cfg;
+            c.engine_pct = engine_pct;
+            c.centering_pct = centering_pct;
+            let mut peak = 0.0f32;
+            let mut prev = 0.0f32;
+            let mut crossings = 0u32;
+            for i in 1..=125 {
+                let mut t = road_telem(speed, 0.0, i);
+                t.rpm_norm = rpm_norm;
+                let out = eng.step(c, &t, wheel, 0.004);
+                assert!(out.engine_ffb.abs() <= 0.1601);
+                assert!(out.magnitude.abs() <= DI_FFNOMINALMAX);
+                peak = peak.max(out.engine_ffb.abs());
+                if i > 1 && ((prev < 0.0 && out.engine_ffb >= 0.0) || (prev > 0.0 && out.engine_ffb <= 0.0)) {
+                    crossings += 1;
+                }
+                prev = out.engine_ffb;
+            }
+            (peak, crossings)
+        };
+
+        let (idle_peak, idle_crossings) = sample_run(0.12, 100, 0, 0.0, 0.0);
+        let (mid_peak, mid_crossings) = sample_run(0.55, 100, 0, 15.0, 0.0);
+        let (red_peak, red_crossings) = sample_run(0.98, 100, 0, 28.0, 0.0);
+        let (half_peak, _) = sample_run(0.98, 50, 0, 28.0, 0.0);
+
+        assert!(idle_peak > 0.02 && idle_peak < 0.07, "expected subtle idle thrum: {idle_peak}");
+        assert!(mid_peak > idle_peak && red_peak > mid_peak, "amplitude should rise with RPM: {idle_peak} < {mid_peak} < {red_peak}");
+        assert!(mid_crossings > idle_crossings && red_crossings > mid_crossings, "frequency should rise with RPM: {idle_crossings} < {mid_crossings} < {red_crossings}");
+        assert!((half_peak - red_peak * 0.5).abs() < 0.005, "gain should scale linearly: half={half_peak}, full={red_peak}");
+
+        // 5. High steering torque gently damps Engine FFB so it never fights centering/counter-steer.
+        let (straight_peak, _) = sample_run(0.85, 100, 100, 25.0, 0.0);
+        let (corner_peak, _) = sample_run(0.85, 100, 100, 25.0, 0.9);
+        assert!(
+            corner_peak < straight_peak * 0.80,
+            "high steering torque should duck engine FFB: corner={corner_peak}, straight={straight_peak}"
+        );
+    }
+
+    #[test]
+    fn gear_shift_ffb_impulse_upshift_vs_downshift_decays_crisply_and_respects_toggle() {
+        let mut cfg = default_ffb();
+        cfg.centering_pct = 0;
+        cfg.rumble_pct = 0;
+        cfg.impact_pct = 0;
+        cfg.shift_enabled = true;
+        cfg.shift_pct = 100;
+
+        let run_shift = |shift_kind: u8, c: FfbSettings, engine_on: bool, is_boat: bool| -> (f32, f32, f32) {
+            let mut eng = FfbEngine::new();
+            let mut peak = 0.0f32;
+            let mut first = 0.0f32;
+            let mut after_80ms = 0.0f32;
+            for i in 1..=25 {
+                let mut t = road_telem(20.0, 0.0, i);
+                t.engine_running = engine_on;
+                t.is_boat = is_boat;
+                t.shift_seq = 1;
+                t.shift_kind = shift_kind;
+                let out = eng.step(c, &t, 0.0, 0.004);
+                assert!(out.shift_ffb.abs() <= 0.4501);
+                assert!(out.magnitude.abs() <= DI_FFNOMINALMAX);
+                if i == 1 {
+                    first = out.shift_ffb;
+                }
+                peak = peak.max(out.shift_ffb.abs());
+                if i == 22 {
+                    after_80ms = out.shift_ffb;
+                }
+            }
+            (first, peak, after_80ms)
+        };
+
+        let (up_first, up_peak, up_tail) = run_shift(SHIFT_UP, cfg, true, false);
+        let (_dn_first, dn_peak, dn_tail) = run_shift(SHIFT_DOWN, cfg, true, false);
+        assert!(up_first.abs() > 0.05, "upshift should fire immediately on first 4 ms tick: {up_first}");
+        assert!(up_peak > dn_peak, "upshift kick should be sharper than downshift pulse: up={up_peak}, dn={dn_peak}");
+        assert!(dn_peak > 0.10, "downshift should still be crisply tactile: {dn_peak}");
+        assert_eq!(up_tail, 0.0, "upshift pulse (~48 ms) must decay completely by 88 ms: {up_tail}");
+        assert_eq!(dn_tail, 0.0, "downshift pulse (~65 ms) must decay completely by 88 ms: {dn_tail}");
+
+        // Toggle off, 0% strength, engine off, or boat -> strictly 0.0.
+        let mut cfg_off = cfg;
+        cfg_off.shift_enabled = false;
+        assert_eq!(run_shift(SHIFT_UP, cfg_off, true, false).1, 0.0);
+        let mut cfg_zero = cfg;
+        cfg_zero.shift_pct = 0;
+        assert_eq!(run_shift(SHIFT_UP, cfg_zero, true, false).1, 0.0);
+        assert_eq!(run_shift(SHIFT_UP, cfg, false, false).1, 0.0);
+        assert_eq!(run_shift(SHIFT_UP, cfg, true, true).1, 0.0);
+
+        // Consecutive shifts alternate initial sign so steering is never biased left or right.
+        let mut eng = FfbEngine::new();
+        let mut t1 = road_telem(20.0, 0.0, 1);
+        t1.shift_seq = 1;
+        t1.shift_kind = SHIFT_UP;
+        let s1 = eng.step(cfg, &t1, 0.0, 0.008).shift_ffb;
+        let mut t2 = road_telem(25.0, 0.0, 2);
+        t2.shift_seq = 2;
+        t2.shift_kind = SHIFT_UP;
+        let s2 = eng.step(cfg, &t2, 0.0, 0.008).shift_ffb;
+        assert!(s1 * s2 < 0.0, "consecutive shifts must alternate sign: s1={s1}, s2={s2}");
     }
 }

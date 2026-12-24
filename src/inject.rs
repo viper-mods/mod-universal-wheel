@@ -71,7 +71,9 @@ pub const SLOT_IDS: [u16; 22] = [
     ID_FRONTEND_RT,         // 21
 ];
 
-const SLOTS: usize = SLOT_IDS.len();
+/// Dynamic slot index for `INPUT_VEH_RADIO_WHEEL` (resolved by JOAAT hash in `ACTION_HASH_TABLE`).
+pub const SLOT_RADIO_WHEEL: usize = SLOT_IDS.len();
+const SLOTS: usize = SLOT_IDS.len() + 1;
 const NONE: u32 = u32::MAX;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -87,10 +89,12 @@ static HITS_THR: AtomicU32 = AtomicU32::new(0);
 static HITS_BRK: AtomicU32 = AtomicU32::new(0);
 static HITS_PAD: AtomicU32 = AtomicU32::new(0);
 
-// CPadDevice bit indices (verified in GTA VI 1.0.2.1 `CPadDevice::Update` `0x007A_4150`).
-// Only non-conflicting dedicated bits are written to CPadDevice; driving actions & MT shifts use
-// exact per-action `ActionState_Value` slots so wheel buttons never fire unintended GTA inputs.
-const PAD_BIT_VIEW: u32 = 1 << 5;
+// CPadDevice bit indices (verified in GTA VI 1.0.2.1 `CPadDevice::Update` `0x007A_4150` /
+// `WRITE_BUTTON` `0x0439_EEB0`, `PAD_DEVICE_BUTTON_BITS`).
+// Only non-conflicting dedicated bits are written to CPadDevice; driving actions, headlights,
+// turn signals, and MT shifts never touch D-Pad/shoulder bits so they never trigger unintended
+// GTA VI controls or collide with other mods.
+pub const PAD_BIT_VIEW: u32 = 1 << 8; // View (Camera switch)
 
 /// Returns `true` for land vehicles & boats (excludes Planes `1`, Helis `5/6`, Blimps `8` so
 /// Universal Wheel & Pedals never interferes with Aircraft Tools).
@@ -219,15 +223,17 @@ pub fn compute_injection_plan(
     if out.btn(ButtonRole::Horn) {
         vals[6] = Some(1.0);
     }
-    if out.btn(ButtonRole::Headlights) {
-        vals[7] = Some(1.0);
-    }
+    // Headlights, Left/Right Turn Signals, and Nitro are handled directly via GTA VI 1.0.2.1
+    // native vehicle commands in `lib.rs` (zero D-Pad / CPadDevice bit conflicts!).
     if out.btn(ButtonRole::LookBehind) {
         vals[8] = Some(1.0);
     }
     if out.btn(ButtonRole::Camera) {
         vals[9] = Some(1.0);
         pad |= PAD_BIT_VIEW;
+    }
+    if out.btn(ButtonRole::Radio) {
+        vals[SLOT_RADIO_WHEEL] = Some(1.0);
     }
 
     // Legacy fallback ONLY when `viper-manual-transmission` direct export bridge is NOT connected.
@@ -339,6 +345,28 @@ mod imp {
     const RESOLVE_ACTION: usize = 0x0501_BDD0;
     const ACTION_STATE: usize = 0xD0;
     const ACTION_COUNT: usize = 0x35C;
+    const ACTION_HASH_TABLE: usize = 0x0619_1240;
+
+    const fn joaat_lower(s: &[u8]) -> u32 {
+        let mut h: u32 = 0;
+        let mut i = 0;
+        while i < s.len() {
+            let mut b = s[i];
+            if b >= b'A' && b <= b'Z' {
+                b += 32;
+            }
+            h = h.wrapping_add(b as u32);
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+            i += 1;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h = h.wrapping_add(h << 15);
+        h
+    }
+
+    const HASH_VEH_RADIO_WHEEL: u32 = joaat_lower(b"INPUT_VEH_RADIO_WHEEL");
 
     const PAD_USER: usize = 0x2C;
     const PAD_BUTTONS: usize = 0x30;
@@ -436,17 +464,20 @@ mod imp {
         }
         let b = pad.add(PAD_BUTTONS).cast::<u32>();
         let prev = pad.add(PAD_PREV_BUTTONS).cast::<u32>();
+        let raw = pad.add(PAD_RAW_BUTTONS).cast::<u32>();
         if (last & !3) != 0 {
             prev.write(prev.read() | (last & !3));
         }
         let mut gone = last & !mask;
         if gone != 0 {
             let real_pad = if pad.add(PAD_CONNECTED).read() == 1 {
-                pad.add(PAD_RAW_BUTTONS).cast::<u32>().read_unaligned()
+                raw.read_unaligned()
             } else {
                 0
             };
-            b.write(b.read() & !((gone & !real_pad) & !3));
+            let clear_bits = (gone & !real_pad) & !3;
+            b.write(b.read() & !clear_bits);
+            raw.write_unaligned(raw.read_unaligned() & !clear_bits);
             while gone != 0 {
                 let i = gone.trailing_zeros() as usize;
                 gone &= gone - 1;
@@ -459,6 +490,7 @@ mod imp {
             return;
         }
         b.write(b.read() | (mask & !3));
+        raw.write_unaligned(raw.read_unaligned() | (mask & !3));
         let mut m = mask;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
@@ -585,10 +617,30 @@ mod imp {
         }
     }
 
+    fn find_action_id_by_hash(target_hash: u32) -> Option<u16> {
+        let base = hooks::game_base();
+        if base == 0 {
+            return None;
+        }
+        unsafe {
+            let table = (base + ACTION_HASH_TABLE) as *const u32;
+            for id in 0..ACTION_COUNT {
+                if table.add(id).read_unaligned() == target_hash {
+                    return Some(id as u16);
+                }
+            }
+        }
+        None
+    }
+
     pub fn resolve_all_states() {
         for (i, &id) in SLOT_IDS.iter().enumerate() {
             set_state(i, state_of(id));
         }
+        let radio_state = find_action_id_by_hash(HASH_VEH_RADIO_WHEEL)
+            .map(state_of)
+            .unwrap_or(0);
+        set_state(SLOT_RADIO_WHEEL, radio_state);
     }
 
     /// Reads GTA VI's `CVehicle::m_vehicleType` (`veh + 0xFA`).
@@ -631,6 +683,7 @@ mod tests {
     fn brake_to_reverse_off_holds_handbrake_at_standstill() {
         let out = DrivingOutputs {
             steer: Some(0.25),
+            steer_physical: Some(0.25),
             throttle: Some(0.0),
             brake: Some(0.8),
             clutch: Some(0.5),
@@ -685,5 +738,43 @@ mod tests {
         assert_eq!(mix(0.4, None), (0.4, false));
         assert_eq!(mix(0.4, Some(0.8)), (0.8, true));
         assert_eq!(mix(0.9, Some(0.3)), (0.9, false));
+    }
+
+    #[test]
+    fn headlights_signals_camera_and_radio_have_zero_pad_conflicts() {
+        // Headlights, Left/Right Turn Signals, and Nitro use direct GTA VI vehicle natives
+        // and MUST NOT emit any CPadDevice bits (never triggers D-Pad/turn-signal collisions!).
+        for role in [
+            ButtonRole::Headlights,
+            ButtonRole::SignalLeft,
+            ButtonRole::SignalRight,
+            ButtonRole::Nitro,
+        ] {
+            let out = DrivingOutputs {
+                buttons: 1 << (role as u32),
+                ..DrivingOutputs::default()
+            };
+            let plan = compute_injection_plan(&out, true, 15.0, ShiftPreset::Off, true, true);
+            assert_eq!(plan.pad_mask, 0, "{role:?} must not set CPadDevice bits");
+            assert!(plan.slots.iter().all(|s| s.is_none()), "{role:?} must not set conflicting action slots");
+        }
+
+        let out_cam = DrivingOutputs {
+            buttons: 1 << (ButtonRole::Camera as u32),
+            ..DrivingOutputs::default()
+        };
+        let plan_cam = compute_injection_plan(&out_cam, true, 10.0, ShiftPreset::Off, true, true);
+        assert_eq!(plan_cam.slots[9], Some(1.0));
+        assert_eq!(plan_cam.pad_mask, PAD_BIT_VIEW);
+        assert_eq!(PAD_BIT_VIEW, 1 << 8);
+
+        // Radio emits ONLY the dedicated `INPUT_VEH_RADIO_WHEEL` action slot (zero CPadDevice conflicts).
+        let out_rad = DrivingOutputs {
+            buttons: 1 << (ButtonRole::Radio as u32),
+            ..DrivingOutputs::default()
+        };
+        let plan_rad = compute_injection_plan(&out_rad, true, 20.0, ShiftPreset::Off, true, true);
+        assert_eq!(plan_rad.slots[SLOT_RADIO_WHEEL], Some(1.0));
+        assert_eq!(plan_rad.pad_mask, 0);
     }
 }

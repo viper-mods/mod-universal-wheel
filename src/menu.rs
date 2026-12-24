@@ -18,7 +18,7 @@ use crate::mapping::{
     AxisRole, ButtonRole, Config, LearnKind, LearnResult, LearnSession, STEER_LOCK_OPTIONS,
 };
 use crate::mt_bridge::{self, MtBridgeState};
-use crate::{ffb, hid, save_config, worker};
+use crate::{ffb, hid, save_config, udp_telemetry, worker, NitroState, VehicleLightsState};
 
 const PAGE_MAIN: u32 = 1;
 const PAGE_AXES: u32 = 2;
@@ -27,18 +27,28 @@ const PAGE_SHIFTER: u32 = 7;
 const PAGE_TUNING: u32 = 4;
 const PAGE_DEVICES: u32 = 5;
 const PAGE_FFB: u32 = 6;
+const PAGE_HF8: u32 = 8;
 
 pub struct WheelState {
     pub cfg: Config,
     pub learn: Option<LearnSession>,
     pub mt: MtBridgeState,
+    pub nitro: NitroState,
+    pub lights: VehicleLightsState,
     pub last_refresh_ms: u64,
     pub hooks_note: String,
     pub prev_veh_addr: usize,
+    pub active_vtype: u8,
     pub prev_fwd: f32,
     pub prev_lat: f32,
     pub prev_vert: f32,
+    pub prev_up: [f32; 3],
+    pub prev_fwd_vec: [f32; 3],
     pub telem_seq: u32,
+    pub hf8_was_active: bool,
+    pub hf8_tracker: udp_telemetry::Hf8CueTracker,
+    pub gear_tracker: crate::GearShiftTracker,
+    pub est_gear: u8,
 }
 
 impl WheelState {
@@ -47,13 +57,22 @@ impl WheelState {
             cfg,
             learn: None,
             mt: MtBridgeState::new(),
+            nitro: NitroState::new(),
+            lights: VehicleLightsState::new(),
             last_refresh_ms: 0,
             hooks_note: String::from("standby"),
             prev_veh_addr: 0,
+            active_vtype: 0,
             prev_fwd: 0.0,
             prev_lat: 0.0,
             prev_vert: 0.0,
+            prev_up: [0.0, 0.0, 1.0],
+            prev_fwd_vec: [0.0, 1.0, 0.0],
             telem_seq: 0,
+            hf8_was_active: false,
+            hf8_tracker: udp_telemetry::Hf8CueTracker::new(),
+            gear_tracker: crate::GearShiftTracker::new(),
+            est_gear: 1,
         }
     }
 }
@@ -86,7 +105,7 @@ impl WheelMenu {
             Row::submenu("Bind Axes (Move to Bind)")
                 .description("Map Steering, Throttle, Brake, Analog Clutch & Handbrake across any USB device"),
             Row::submenu("Bind Buttons (Press to Bind)")
-                .description("Map Shift Up/Down paddles, Handbrake, Horn, Camera, Headlights & MT Mode/Range/Splitter"),
+                .description("Map paddles, Handbrake, Horn, Camera, Headlights, Turn Signals, Radio, Nitro & MT"),
             Row::submenu("H-Pattern Shifter (R / 1-8)")
                 .detail(if bound_h > 0 { format!("{bound_h} bound") } else { String::from(mt_status) })
                 .description("Direct Manual Transmission bridge: bind R & 1st-8th H-shifter gates (all released = Neutral)"),
@@ -95,6 +114,9 @@ impl WheelMenu {
             Row::submenu("Force Feedback (FFB)")
                 .detail(if st.cfg.ffb_enabled { format!("{}%", st.cfg.ffb_strength_pct) } else { String::from("Off") })
                 .description("DirectInput8 FFB: strength, centering/drift, road rumble, impacts, invert & test pulse"),
+            Row::submenu("HF8 Pro / HFS Telemetry")
+                .detail(if st.cfg.hf8_udp_enabled { format!(":{}", st.cfg.hf8_udp_port) } else { String::from("Off") })
+                .description("Opt-in 60 Hz Forza Horizon 5 UDP telemetry for Next Level Racing HF8 Pro (NLR HFS) & SimHub"),
             Row::submenu("Detected Devices & Live Axes")
                 .description("Inspect all connected USB wheels/pedals, live values & dump diagnostic log"),
             Row::action("Save Bindings & Settings")
@@ -162,7 +184,7 @@ impl WheelMenu {
         );
         rows.push(
             Row::action("Clear Wheel Button Bindings")
-                .description("Unbind paddles, Handbrake, Horn, Look Behind, Camera, Headlights & MT toggles"),
+                .description("Unbind paddles, Handbrake, Horn, Camera, Headlights, Signals, Radio, Nitro & MT"),
         );
         rows
     }
@@ -238,16 +260,25 @@ impl WheelMenu {
             Row::action("Throttle Deadzone")
                 .detail(format!("{}%", cfg.throttle_deadzone_pct))
                 .description("Enter: cycle 0%..20% resting deadzone for gas pedal"),
+            Row::action("Throttle Linearity")
+                .detail(format!("{}%", cfg.throttle_linearity_pct))
+                .description("Enter: cycle 50%..250% throttle curve (100% linear, >100% softer start)"),
             Row::toggle("Brake Invert", cfg.brake_invert)
                 .description("Flip brake pedal direction (extra toggle on top of auto-detected invert)"),
             Row::action("Brake Deadzone")
                 .detail(format!("{}%", cfg.brake_deadzone_pct))
                 .description("Enter: cycle 0%..20% resting deadzone / load-cell pre-load for brake"),
+            Row::action("Brake Linearity")
+                .detail(format!("{}%", cfg.brake_linearity_pct))
+                .description("Enter: cycle 50%..250% brake curve (100% linear, >100% finer trail-braking)"),
             Row::toggle("Clutch Invert", cfg.clutch_invert)
                 .description("Flip analog clutch pedal direction (extra toggle on top of auto-detected invert)"),
             Row::action("Clutch Deadzone")
                 .detail(format!("{}%", cfg.clutch_deadzone_pct))
                 .description("Enter: cycle 0%..20% resting deadzone for analog clutch pedal"),
+            Row::action("Clutch Linearity")
+                .detail(format!("{}%", cfg.clutch_linearity_pct))
+                .description("Enter: cycle 50%..250% clutch curve (100% linear, >100% softer bite point)"),
             Row::toggle("Combined Pedals", cfg.combined_pedals)
                 .description("For older single-axis wheels where Gas (+) and Brake (-) share one axis"),
             Row::toggle("Brake-to-Reverse", cfg.brake_to_reverse)
@@ -257,6 +288,12 @@ impl WheelMenu {
             Row::action("Legacy MT Fallback")
                 .detail(cfg.mt_shift_preset.label())
                 .description("Only used for older Manual Transmission (< v0.4.22); ignored when Direct Bridge is live"),
+            Row::action("Nitro / Boost Strength")
+                .detail(format!("{}%", cfg.nitro_strength_pct))
+                .description("Enter: cycle 25%..200% smooth forward Nitro boost acceleration (100% default)"),
+            Row::action("Impact / Curb FFB")
+                .detail(format!("{}%", cfg.ffb_impact_pct))
+                .description("Enter: cycle 0%..200% crash, collision & sidewalk/curb FFB jolt strength (100% default)"),
             Row::action("Re-Calibrate Resting Centers")
                 .description("Take feet off pedals, center wheel & press Enter to capture neutral resting values"),
         ]
@@ -275,16 +312,50 @@ impl WheelMenu {
             Row::action("Centering / Aligning")
                 .detail(format!("{}%", cfg.ffb_centering_pct))
                 .description("Enter: cycle 0%..100% speed-sensitive self-aligning torque & drift counter-steer"),
+            Row::action("FFB Center Boost")
+                .detail(format!("{}%", cfg.ffb_center_boost_pct))
+                .description("Enter: cycle 0%..200% extra recentering spring boost (0% = normal, 100% = +100%)"),
             Row::action("Road / Off-Road Rumble")
                 .detail(format!("{}%", cfg.ffb_rumble_pct))
                 .description("Enter: cycle 0%..100% road surface texture, curb & off-road suspension vibration"),
-            Row::action("Collision Impacts")
+            Row::action("Impact / Curb FFB")
                 .detail(format!("{}%", cfg.ffb_impact_pct))
-                .description("Enter: cycle 0%..100% crash & hard-landing transient steering wheel jolts"),
+                .description("Enter: cycle 0%..200% crash, collision & sidewalk/curb FFB jolt strength (100% default)"),
+            Row::action("Engine FFB")
+                .detail(format!("{}%", cfg.ffb_engine_pct))
+                .description("Enter: cycle 0%..100% live engine RPM vibration (15-52 Hz idle to redline; off when engine off)"),
+            Row::action("High-RPM Vibration")
+                .detail(format!("{}%", cfg.ffb_rpm_vib_pct))
+                .description("Enter: cycle 0%..100% subtle wheel buzz above 78% RPM to redline (0% default; silent parked)"),
+            Row::toggle("Gear Shift FFB", cfg.ffb_shift_enabled)
+                .description("Crisp tactile FFB kick when a gear shift engages (distinct upshift & downshift feel)"),
+            Row::action("Gear Shift FFB Strength")
+                .detail(format!("{}%", cfg.ffb_shift_pct))
+                .description("Enter: cycle 0%..100% gear shift kick intensity (70% default)"),
             Row::toggle("Invert FFB Direction", cfg.ffb_invert)
                 .description("Flip FFB torque polarity if your wheel pulls away from center instead of centering"),
             Row::action("Test FFB Pulse")
                 .description("Send a safe 0.9 s left/right test tug to verify your wheelbase responds"),
+        ]
+    }
+
+    fn hf8_rows(cfg: &Config) -> Vec<Row> {
+        let ip = udp_telemetry::format_ipv4(cfg.hf8_udp_ip);
+        vec![
+            Row::toggle("HF8 Pro / NLR HFS (UDP)", cfg.hf8_udp_enabled)
+                .description("Stream 60 Hz Forza Horizon 5 (324B) UDP telemetry to NLR HFS / SimHub (off by default)"),
+            Row::action("UDP Telemetry Status")
+                .detail(udp_telemetry::status_summary(cfg.hf8_udp_enabled, cfg.hf8_udp_ip, cfg.hf8_udp_port))
+                .description(format!("Target: {ip}:{} | In NLR HFS select Forza Horizon 5 profile on port 5300", cfg.hf8_udp_port)),
+            Row::action("Target UDP Port")
+                .detail(format!("{}", cfg.hf8_udp_port))
+                .description("Enter: cycle 5300 (NLR HFS default) / 4123 / 5301 / 5555 (custom IP/port in Launcher UI)"),
+            Row::action("Telemetry Intensity")
+                .detail(format!("{}%", cfg.hf8_udp_intensity_pct))
+                .description("Enter: cycle 25%..200% acceleration, curb & road rumble scale (100% default)"),
+            Row::action("Test HF8 Pulse")
+                .detail(if udp_telemetry::test_pulse_active() { "Sending..." } else { "Enter" })
+                .description("Send a 1.2 s multi-zone RPM/G-force/curb test burst to HF8 Pro even while parked"),
         ]
     }
 
@@ -363,6 +434,7 @@ impl WheelMenu {
             PAGE_SHIFTER => page.set_rows(Self::shifter_rows(&st)),
             PAGE_TUNING => page.set_rows(Self::tuning_rows(&st.cfg)),
             PAGE_FFB => page.set_rows(Self::ffb_rows(&st.cfg)),
+            PAGE_HF8 => page.set_rows(Self::hf8_rows(&st.cfg)),
             PAGE_DEVICES => page.set_rows(Self::devices_rows(&devs)),
             _ => {}
         }
@@ -464,7 +536,7 @@ impl MenuHandler for WheelMenu {
         };
         if should_refresh {
             let pid = menu.page().map(|p| p.id).unwrap_or(0);
-            if matches!(pid, PAGE_MAIN | PAGE_AXES | PAGE_BUTTONS | PAGE_SHIFTER | PAGE_FFB | PAGE_DEVICES) {
+            if matches!(pid, PAGE_MAIN | PAGE_AXES | PAGE_BUTTONS | PAGE_SHIFTER | PAGE_FFB | PAGE_HF8 | PAGE_DEVICES) {
                 self.refresh_current_page(menu);
             }
         }
@@ -504,10 +576,14 @@ impl MenuHandler for WheelMenu {
                     menu.push(Page::new(PAGE_FFB, "Force Feedback", Self::ffb_rows(&st.cfg)));
                 }
                 (PAGE_MAIN, 7) => {
+                    let st = self.state.borrow();
+                    menu.push(Page::new(PAGE_HF8, "HF8 Pro / HFS", Self::hf8_rows(&st.cfg)));
+                }
+                (PAGE_MAIN, 8) => {
                     let devs = worker::latest_devices();
                     menu.push(Page::new(PAGE_DEVICES, "USB Devices", Self::devices_rows(&devs)));
                 }
-                (PAGE_MAIN, 8) => {
+                (PAGE_MAIN, 9) => {
                     let cfg_copy = self.state.borrow().cfg.clone();
                     let (ax, gen, h) = cfg_copy.binding_counts();
                     let ok = save_config(g, &cfg_copy);
@@ -681,22 +757,57 @@ impl MenuHandler for WheelMenu {
                                     st.cfg.throttle_deadzone_pct = 0;
                                 }
                             }
-                            8 => {
+                            7 => {
+                                st.cfg.throttle_linearity_pct = if st.cfg.throttle_linearity_pct >= 250 {
+                                    50
+                                } else {
+                                    (st.cfg.throttle_linearity_pct + 10).min(250)
+                                };
+                            }
+                            9 => {
                                 st.cfg.brake_deadzone_pct = (st.cfg.brake_deadzone_pct + 2) % 22;
                                 if st.cfg.brake_deadzone_pct > 20 {
                                     st.cfg.brake_deadzone_pct = 0;
                                 }
                             }
                             10 => {
+                                st.cfg.brake_linearity_pct = if st.cfg.brake_linearity_pct >= 250 {
+                                    50
+                                } else {
+                                    (st.cfg.brake_linearity_pct + 10).min(250)
+                                };
+                            }
+                            12 => {
                                 st.cfg.clutch_deadzone_pct = (st.cfg.clutch_deadzone_pct + 2) % 22;
                                 if st.cfg.clutch_deadzone_pct > 20 {
                                     st.cfg.clutch_deadzone_pct = 0;
                                 }
                             }
-                            14 => {
+                            13 => {
+                                st.cfg.clutch_linearity_pct = if st.cfg.clutch_linearity_pct >= 250 {
+                                    50
+                                } else {
+                                    (st.cfg.clutch_linearity_pct + 10).min(250)
+                                };
+                            }
+                            17 => {
                                 st.cfg.mt_shift_preset = st.cfg.mt_shift_preset.next();
                             }
-                            15 => {
+                            18 => {
+                                st.cfg.nitro_strength_pct = if st.cfg.nitro_strength_pct >= 200 {
+                                    25
+                                } else {
+                                    (st.cfg.nitro_strength_pct + 25).min(200)
+                                };
+                            }
+                            19 => {
+                                st.cfg.ffb_impact_pct = if st.cfg.ffb_impact_pct >= 200 {
+                                    0
+                                } else {
+                                    (st.cfg.ffb_impact_pct + 20).min(200)
+                                };
+                            }
+                            20 => {
                                 let devs = worker::latest_devices();
                                 let n = st.cfg.recalibrate_resting_centers(&devs);
                                 for line in st.cfg.diagnostic_lines() {
@@ -721,6 +832,7 @@ impl MenuHandler for WheelMenu {
                     let cfg_copy = {
                         let mut st = self.state.borrow_mut();
                         let step10 = |v: u8| if v >= 100 { 0 } else { (v + 10).min(100) };
+                        let step20_boost = |v: u16| if v >= 200 { 0 } else { (v + 20).min(200) };
                         match r {
                             1 => {
                                 ffb::request_rescan();
@@ -735,20 +847,91 @@ impl MenuHandler for WheelMenu {
                                 should_save = true;
                             }
                             4 => {
-                                st.cfg.ffb_rumble_pct = step10(st.cfg.ffb_rumble_pct);
+                                st.cfg.ffb_center_boost_pct = step20_boost(st.cfg.ffb_center_boost_pct);
                                 should_save = true;
                             }
                             5 => {
-                                st.cfg.ffb_impact_pct = step10(st.cfg.ffb_impact_pct);
+                                st.cfg.ffb_rumble_pct = step10(st.cfg.ffb_rumble_pct);
+                                should_save = true;
+                            }
+                            6 => {
+                                st.cfg.ffb_impact_pct = step20_boost(st.cfg.ffb_impact_pct);
                                 should_save = true;
                             }
                             7 => {
+                                st.cfg.ffb_engine_pct = step10(st.cfg.ffb_engine_pct);
+                                should_save = true;
+                            }
+                            8 => {
+                                st.cfg.ffb_rpm_vib_pct = step10(st.cfg.ffb_rpm_vib_pct);
+                                should_save = true;
+                            }
+                            10 => {
+                                st.cfg.ffb_shift_pct = step10(st.cfg.ffb_shift_pct);
+                                should_save = true;
+                            }
+                            12 => {
                                 if !st.cfg.ffb_enabled {
                                     note = Some(String::from("Enable Force Feedback first to run Test FFB Pulse."));
                                 } else {
                                     ffb::request_test_pulse();
                                     note = Some(format!("Sending FFB test pulse ({})", ffb::status_text()));
                                 }
+                            }
+                            _ => {}
+                        }
+                        st.cfg.clone()
+                    };
+                    if should_save {
+                        save_config(g, &cfg_copy);
+                        worker::publish_config(&cfg_copy);
+                    }
+                    if let Some(msg) = note {
+                        let _ = g.notify(&msg);
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_HF8, r) => {
+                    let mut note: Option<String> = None;
+                    let mut should_save = false;
+                    let cfg_copy = {
+                        let mut st = self.state.borrow_mut();
+                        match r {
+                            1 => {
+                                note = Some(format!(
+                                    "HF8 UDP: {}",
+                                    udp_telemetry::status_summary(
+                                        st.cfg.hf8_udp_enabled,
+                                        st.cfg.hf8_udp_ip,
+                                        st.cfg.hf8_udp_port,
+                                    )
+                                ));
+                            }
+                            2 => {
+                                let presets = udp_telemetry::UDP_PORT_PRESETS;
+                                let idx = presets
+                                    .iter()
+                                    .position(|&p| p == st.cfg.hf8_udp_port)
+                                    .map(|i| (i + 1) % presets.len())
+                                    .unwrap_or(0);
+                                st.cfg.hf8_udp_port = presets[idx];
+                                should_save = true;
+                            }
+                            3 => {
+                                st.cfg.hf8_udp_intensity_pct = if st.cfg.hf8_udp_intensity_pct >= 200 {
+                                    25
+                                } else {
+                                    (st.cfg.hf8_udp_intensity_pct + 25).min(200)
+                                };
+                                should_save = true;
+                            }
+                            4 => {
+                                udp_telemetry::request_test_pulse();
+                                note = Some(format!(
+                                    "Sending 1.2 s HF8 Pro test telemetry burst to {}:{}...",
+                                    udp_telemetry::format_ipv4(st.cfg.hf8_udp_ip),
+                                    st.cfg.hf8_udp_port
+                                ));
                             }
                             _ => {}
                         }
@@ -800,16 +983,23 @@ impl MenuHandler for WheelMenu {
                         }
                         (PAGE_TUNING, 4) => st.cfg.steer_invert = on,
                         (PAGE_TUNING, 5) => st.cfg.throttle_invert = on,
-                        (PAGE_TUNING, 7) => st.cfg.brake_invert = on,
-                        (PAGE_TUNING, 9) => st.cfg.clutch_invert = on,
-                        (PAGE_TUNING, 11) => st.cfg.combined_pedals = on,
-                        (PAGE_TUNING, 12) => st.cfg.brake_to_reverse = on,
-                        (PAGE_TUNING, 13) => {
+                        (PAGE_TUNING, 8) => st.cfg.brake_invert = on,
+                        (PAGE_TUNING, 11) => st.cfg.clutch_invert = on,
+                        (PAGE_TUNING, 14) => st.cfg.combined_pedals = on,
+                        (PAGE_TUNING, 15) => st.cfg.brake_to_reverse = on,
+                        (PAGE_TUNING, 16) => {
                             st.cfg.mt_direct_bridge = on;
                             st.mt.request_reprobe();
                         }
                         (PAGE_FFB, 0) => st.cfg.ffb_enabled = on,
-                        (PAGE_FFB, 6) => st.cfg.ffb_invert = on,
+                        (PAGE_FFB, 9) => st.cfg.ffb_shift_enabled = on,
+                        (PAGE_FFB, 11) => st.cfg.ffb_invert = on,
+                        (PAGE_HF8, 0) => {
+                            st.cfg.hf8_udp_enabled = on;
+                            if !on {
+                                udp_telemetry::shutdown();
+                            }
+                        }
                         _ => {}
                     }
                     st.cfg.clone()
@@ -837,6 +1027,7 @@ mod tests {
             "H-Pattern Shifter",
             "Tuning & Calib",
             "Force Feedback",
+            "HF8 Pro / HFS",
             "USB Devices",
         ];
         for t in titles {
@@ -851,6 +1042,7 @@ mod tests {
             WheelMenu::shifter_rows(&st),
             WheelMenu::tuning_rows(&st.cfg),
             WheelMenu::ffb_rows(&st.cfg),
+            WheelMenu::hf8_rows(&st.cfg),
             WheelMenu::devices_rows(&[]),
         ] {
             assert!(!rows.is_empty());

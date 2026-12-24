@@ -117,7 +117,7 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.4</span></h1>
+      <h1>Universal Wheel &amp; Pedals <span class="badge accent">v0.1.11</span></h1>
       <div class="sub">Multi-USB wheel, mixed-brand separate pedals (Moza + Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld), DirectInput8 Force Feedback, H-pattern shifter &amp; Direct Manual Transmission bridge</div>
     </div>
     <span id="saveBadge" class="badge">Ready</span>
@@ -170,6 +170,16 @@
             <option value="2">D-Pad Up / Down (Fallback)</option>
             <option value="3">Off</option>
           </select>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Nitro / Boost Strength</strong>
+          <span>Smooth race-safe forward acceleration when holding your bound wheel Nitro button (25%–200%; 3.5 s tank with automatic recharge &amp; safe speed taper).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="nitro_strength_pct" min="25" max="200" step="25" value="100" />
+          <span class="val-pill" id="val_nitro_strength_pct">100%</span>
         </div>
       </div>
     </div>
@@ -241,6 +251,13 @@
         </div>
       </div>
       <div class="row">
+        <div class="row-info"><strong>Throttle Linearity Curve</strong><span>50% = sharper bite, 100% = linear, 250% = softer low-end feathering.</span></div>
+        <div class="ctrl">
+          <input type="range" id="throttle_linearity_pct" min="50" max="250" step="5" value="100" />
+          <span class="val-pill" id="val_throttle_linearity_pct">100%</span>
+        </div>
+      </div>
+      <div class="row">
         <div class="row-info"><strong>Brake Deadzone &amp; Invert</strong><span>Useful for Fanatec load-cell brake pre-load resting offset.</span></div>
         <div class="ctrl">
           <input type="range" id="brake_deadzone_pct" min="0" max="20" step="1" value="3" />
@@ -249,11 +266,25 @@
         </div>
       </div>
       <div class="row">
+        <div class="row-info"><strong>Brake Linearity Curve</strong><span>50% = aggressive initial bite, 100% = linear, 250% = progressive trail-braking.</span></div>
+        <div class="ctrl">
+          <input type="range" id="brake_linearity_pct" min="50" max="250" step="5" value="100" />
+          <span class="val-pill" id="val_brake_linearity_pct">100%</span>
+        </div>
+      </div>
+      <div class="row">
         <div class="row-info"><strong>Clutch Deadzone &amp; Invert</strong><span>Analog clutch pedal for Manual Transmission (progressive bite point, stall relief &amp; free-revving via Direct MT Bridge).</span></div>
         <div class="ctrl">
           <input type="range" id="clutch_deadzone_pct" min="0" max="20" step="1" value="5" />
           <span class="val-pill" id="val_clutch_deadzone_pct">5%</span>
           <label style="display:flex;align-items:center;gap:4px;font-size:12px;"><input type="checkbox" id="clutch_invert" /> Inv</label>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info"><strong>Clutch Linearity Curve</strong><span>50% = earlier engagement, 100% = linear, 250% = finer bite-point modulation.</span></div>
+        <div class="ctrl">
+          <input type="range" id="clutch_linearity_pct" min="50" max="250" step="5" value="100" />
+          <span class="val-pill" id="val_clutch_linearity_pct">100%</span>
         </div>
       </div>
       <div class="row">
@@ -303,6 +334,16 @@
       </div>
       <div class="row">
         <div class="row-info">
+          <strong>FFB Center Boost</strong>
+          <span>Extra recentering spring boost (0%–200%): strengthens near-center &amp; low-speed self-aligning return torque with matched direct-drive damping.</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_center_boost_pct" min="0" max="200" step="10" value="0" />
+          <span class="val-pill" id="val_ffb_center_boost_pct">0%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
           <strong>Road / Off-Road Rumble</strong>
           <span>Surface texture, curb vibration, and off-road suspension chatter.</span>
         </div>
@@ -313,12 +354,49 @@
       </div>
       <div class="row">
         <div class="row-info">
-          <strong>Collision Impacts</strong>
-          <span>Sharp transient jolt impulses on crashes, curb hits, and hard landings.</span>
+          <strong>Impact / Curb FFB</strong>
+          <span>Directional collision jolts, sidewalk/curb bump kicks &amp; hard-landing shocks (0%–200%, 100% default).</span>
         </div>
         <div class="ctrl">
-          <input type="range" id="ffb_impact_pct" min="0" max="100" step="5" value="80" />
-          <span class="val-pill" id="val_ffb_impact_pct">80%</span>
+          <input type="range" id="ffb_impact_pct" min="0" max="200" step="5" value="100" />
+          <span class="val-pill" id="val_ffb_impact_pct">100%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Engine FFB (Live RPM Vibration)</strong>
+          <span>Opt-in subtle full-range engine harmonic vibration scaling from idle (~15 Hz) to redline (~52 Hz), gated to engine running &amp; gently damped under high steering torque (0%–100%).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_engine_pct" min="0" max="100" step="5" value="0" />
+          <span class="val-pill" id="val_ffb_engine_pct">0%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>High-RPM / Redline Vibration</strong>
+          <span>Opt-in subtle periodic engine buzz above ~78% RPM ramping toward redline (0%–100%, silent when parked or low RPM).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_rpm_vib_pct" min="0" max="100" step="5" value="0" />
+          <span class="val-pill" id="val_ffb_rpm_vib_pct">0%</span>
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Gear Shift FFB</strong>
+          <span>Crisp tactile FFB kick whenever a gear shift engages (distinct sharp upshift bump &amp; softer downshift pulse; confirms whether a gear passed).</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="ffb_shift_enabled" checked /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Gear Shift FFB Strength</strong>
+          <span>Controls the intensity of upshift &amp; downshift tactile FFB kicks (0%–100%, 70% default).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="ffb_shift_pct" min="0" max="100" step="5" value="70" />
+          <span class="val-pill" id="val_ffb_shift_pct">70%</span>
         </div>
       </div>
       <div class="row">
@@ -332,6 +410,46 @@
     </div>
   </div>
 
+  <!-- 2c. Next Level Racing HF8 Pro / NLR HFS & SimHub UDP Telemetry -->
+  <div class="card" id="secHf8">
+    <div class="card-head" data-toggle="secHf8">
+      <span class="card-title"><span class="chev">&#9662;</span>HF8 Pro / NLR HFS Telemetry (UDP)</span>
+      <span id="hf8Badge" class="badge">Off</span>
+    </div>
+    <div class="card-body">
+      <p class="note" style="margin-bottom:10px;">
+        <strong>2-Step NLR HFS Setup (HF8 Pro):</strong> 1) Open <strong>Next Level Racing HFS</strong> and select the <strong>Forza Horizon 5</strong> profile (default UDP port <code>5300</code>). 2) Enable <strong>HF8 Pro / NLR HFS Telemetry</strong> below and drive (or use <em>HF8 Pro / HFS &rarr; Test HF8 Pulse</em> in-game)! Also compatible with SimHub ShakeIt Motors (Forza Horizon 5).
+      </p>
+      <div class="row">
+        <div class="row-info">
+          <strong>HF8 Pro / NLR HFS Telemetry (UDP)</strong>
+          <span>Opt-in 60 Hz Forza Horizon 5 "Data Out" (324-byte) UDP broadcaster for 8-zone RPM, gear shift, lateral G, curb/road rumble &amp; crash haptics.</span>
+        </div>
+        <div class="ctrl"><input type="checkbox" id="hf8_udp_enabled" /></div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Target IP &amp; Port</strong>
+          <span>Default <code>127.0.0.1</code> port <code>5300</code> (NLR HFS Forza Horizon 5 default; alternate ports: <code>4123</code>, <code>5301</code>, <code>5555</code>).</span>
+        </div>
+        <div class="ctrl">
+          <input type="text" id="hf8_udp_ip" value="127.0.0.1" style="width:112px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-family:monospace;font-size:12px;" />
+          <input type="number" id="hf8_udp_port" min="1024" max="65535" step="1" value="5300" style="width:74px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-family:monospace;font-size:12px;" />
+        </div>
+      </div>
+      <div class="row">
+        <div class="row-info">
+          <strong>Telemetry Intensity / Road Rumble</strong>
+          <span>Scales G-forces, curb/sidewalk rumble &amp; crash spikes sent to HF8 Pro (25%–200%, 100% default).</span>
+        </div>
+        <div class="ctrl">
+          <input type="range" id="hf8_udp_intensity_pct" min="25" max="200" step="5" value="100" />
+          <span class="val-pill" id="val_hf8_udp_intensity_pct">100%</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 3. Saved Multi-Device Bindings -->
   <div class="card" id="secBindings">
     <div class="card-head" data-toggle="secBindings">
@@ -340,7 +458,7 @@
     </div>
     <div class="card-body">
       <p class="note" style="margin-bottom:8px;">
-        In-game bindings from <strong>Bind Axes</strong>, <strong>Bind Buttons</strong> &amp; <strong>H-Pattern Shifter</strong> auto-save permanently to <code>mods/viper-universal-wheel/store.txt</code> and are never overwritten when you edit sliders here. Only explicit TOML overrides appear below.
+        In-game bindings from <strong>Bind Axes</strong>, <strong>Bind Buttons</strong> &amp; <strong>H-Pattern Shifter</strong> auto-save permanently to <code>mods/viper-universal-wheel/store.txt</code> (plus an automatic backup in <code>%LOCALAPPDATA%\VIper\universal-wheel\store.txt</code> across Vodka Launcher updates) and are never overwritten when you edit sliders here. Only explicit TOML overrides appear below.
       </p>
       <div id="bindList"></div>
     </div>
@@ -378,10 +496,13 @@
     steer_linearity_tenths: 13,
     steer_invert: false,
     throttle_deadzone_pct: 3,
+    throttle_linearity_pct: 100,
     throttle_invert: false,
     brake_deadzone_pct: 3,
+    brake_linearity_pct: 100,
     brake_invert: false,
     clutch_deadzone_pct: 5,
+    clutch_linearity_pct: 100,
     clutch_invert: false,
     handbrake_deadzone_pct: 5,
     handbrake_invert: false,
@@ -392,9 +513,19 @@
     ffb_enabled: true,
     ffb_strength_pct: 70,
     ffb_centering_pct: 80,
+    ffb_center_boost_pct: 0,
     ffb_rumble_pct: 60,
-    ffb_impact_pct: 80,
+    ffb_impact_pct: 100,
+    ffb_engine_pct: 0,
+    ffb_rpm_vib_pct: 0,
+    ffb_shift_enabled: true,
+    ffb_shift_pct: 70,
     ffb_invert: false,
+    nitro_strength_pct: 100,
+    hf8_udp_enabled: false,
+    hf8_udp_ip: "127.0.0.1",
+    hf8_udp_port: 5300,
+    hf8_udp_intensity_pct: 100,
     axis_steer: "",
     axis_throttle: "",
     axis_brake: "",
@@ -407,6 +538,10 @@
     btn_look_behind: "",
     btn_camera: "",
     btn_headlights: "",
+    btn_signal_left: "",
+    btn_signal_right: "",
+    btn_radio: "",
+    btn_nitro: "",
     btn_gear_r: "",
     btn_gear_1: "",
     btn_gear_2: "",
@@ -433,7 +568,11 @@
     { key: "btn_horn", label: "Horn Button" },
     { key: "btn_look_behind", label: "Look Behind Button" },
     { key: "btn_camera", label: "Camera Switch Button" },
-    { key: "btn_headlights", label: "Headlights Button" },
+    { key: "btn_headlights", label: "Headlights (Off / Low / High)" },
+    { key: "btn_signal_left", label: "Left Turn Signal Button" },
+    { key: "btn_signal_right", label: "Right Turn Signal Button" },
+    { key: "btn_radio", label: "Radio Button (Tap/Wheel)" },
+    { key: "btn_nitro", label: "Nitro / Boost Button" },
     { key: "btn_trans_mode", label: "MT Auto / Manual Mode" },
     { key: "btn_range_toggle", label: "MT Range Box (Hi/Lo)" },
     { key: "btn_splitter_toggle", label: "MT Splitter (Hi/Lo)" },
@@ -525,19 +664,32 @@
     $("steer_linearity_tenths").value = String(numVal(m.steer_linearity_tenths, DEFAULTS.steer_linearity_tenths));
     $("steer_invert").checked = boolVal(m.steer_invert, DEFAULTS.steer_invert);
     $("throttle_deadzone_pct").value = String(numVal(m.throttle_deadzone_pct, DEFAULTS.throttle_deadzone_pct));
+    $("throttle_linearity_pct").value = String(numVal(m.throttle_linearity_pct, DEFAULTS.throttle_linearity_pct));
     $("throttle_invert").checked = boolVal(m.throttle_invert, DEFAULTS.throttle_invert);
     $("brake_deadzone_pct").value = String(numVal(m.brake_deadzone_pct, DEFAULTS.brake_deadzone_pct));
+    $("brake_linearity_pct").value = String(numVal(m.brake_linearity_pct, DEFAULTS.brake_linearity_pct));
     $("brake_invert").checked = boolVal(m.brake_invert, DEFAULTS.brake_invert);
     $("clutch_deadzone_pct").value = String(numVal(m.clutch_deadzone_pct, DEFAULTS.clutch_deadzone_pct));
+    $("clutch_linearity_pct").value = String(numVal(m.clutch_linearity_pct, DEFAULTS.clutch_linearity_pct));
     $("clutch_invert").checked = boolVal(m.clutch_invert, DEFAULTS.clutch_invert);
     $("handbrake_deadzone_pct").value = String(numVal(m.handbrake_deadzone_pct, DEFAULTS.handbrake_deadzone_pct));
     $("handbrake_invert").checked = boolVal(m.handbrake_invert, DEFAULTS.handbrake_invert);
     $("ffb_enabled").checked = boolVal(m.ffb_enabled, DEFAULTS.ffb_enabled);
     $("ffb_strength_pct").value = String(numVal(m.ffb_strength_pct, DEFAULTS.ffb_strength_pct));
     $("ffb_centering_pct").value = String(numVal(m.ffb_centering_pct, DEFAULTS.ffb_centering_pct));
+    $("ffb_center_boost_pct").value = String(numVal(m.ffb_center_boost_pct, DEFAULTS.ffb_center_boost_pct));
     $("ffb_rumble_pct").value = String(numVal(m.ffb_rumble_pct, DEFAULTS.ffb_rumble_pct));
     $("ffb_impact_pct").value = String(numVal(m.ffb_impact_pct, DEFAULTS.ffb_impact_pct));
+    $("ffb_engine_pct").value = String(numVal(m.ffb_engine_pct, DEFAULTS.ffb_engine_pct));
+    $("ffb_rpm_vib_pct").value = String(numVal(m.ffb_rpm_vib_pct, DEFAULTS.ffb_rpm_vib_pct));
+    $("ffb_shift_enabled").checked = boolVal(m.ffb_shift_enabled, DEFAULTS.ffb_shift_enabled);
+    $("ffb_shift_pct").value = String(numVal(m.ffb_shift_pct, DEFAULTS.ffb_shift_pct));
     $("ffb_invert").checked = boolVal(m.ffb_invert, DEFAULTS.ffb_invert);
+    $("nitro_strength_pct").value = String(numVal(m.nitro_strength_pct, DEFAULTS.nitro_strength_pct));
+    $("hf8_udp_enabled").checked = boolVal(m.hf8_udp_enabled, DEFAULTS.hf8_udp_enabled);
+    $("hf8_udp_ip").value = (typeof m.hf8_udp_ip === "string" && m.hf8_udp_ip.trim()) ? m.hf8_udp_ip.trim() : DEFAULTS.hf8_udp_ip;
+    $("hf8_udp_port").value = String(numVal(m.hf8_udp_port, DEFAULTS.hf8_udp_port));
+    $("hf8_udp_intensity_pct").value = String(numVal(m.hf8_udp_intensity_pct, DEFAULTS.hf8_udp_intensity_pct));
     updatePills();
     renderBindings();
   }
@@ -551,8 +703,11 @@
     $("val_steer_deadzone_pct").textContent = $("steer_deadzone_pct").value + "%";
     $("val_steer_linearity_tenths").textContent = (Number($("steer_linearity_tenths").value) / 10).toFixed(1);
     $("val_throttle_deadzone_pct").textContent = $("throttle_deadzone_pct").value + "%";
+    $("val_throttle_linearity_pct").textContent = $("throttle_linearity_pct").value + "%";
     $("val_brake_deadzone_pct").textContent = $("brake_deadzone_pct").value + "%";
+    $("val_brake_linearity_pct").textContent = $("brake_linearity_pct").value + "%";
     $("val_clutch_deadzone_pct").textContent = $("clutch_deadzone_pct").value + "%";
+    $("val_clutch_linearity_pct").textContent = $("clutch_linearity_pct").value + "%";
     $("val_handbrake_deadzone_pct").textContent = $("handbrake_deadzone_pct").value + "%";
     const ffbOn = $("ffb_enabled").checked;
     const fb = $("ffbBadge");
@@ -562,8 +717,20 @@
     }
     $("val_ffb_strength_pct").textContent = $("ffb_strength_pct").value + "%";
     $("val_ffb_centering_pct").textContent = $("ffb_centering_pct").value + "%";
+    $("val_ffb_center_boost_pct").textContent = $("ffb_center_boost_pct").value + "%";
     $("val_ffb_rumble_pct").textContent = $("ffb_rumble_pct").value + "%";
     $("val_ffb_impact_pct").textContent = $("ffb_impact_pct").value + "%";
+    $("val_ffb_engine_pct").textContent = $("ffb_engine_pct").value + "%";
+    $("val_ffb_rpm_vib_pct").textContent = $("ffb_rpm_vib_pct").value + "%";
+    $("val_ffb_shift_pct").textContent = $("ffb_shift_pct").value + "%";
+    $("val_nitro_strength_pct").textContent = $("nitro_strength_pct").value + "%";
+    const hf8On = $("hf8_udp_enabled").checked;
+    const hb = $("hf8Badge");
+    if (hb) {
+      hb.textContent = hf8On ? (":" + $("hf8_udp_port").value) : "Off";
+      hb.className = hf8On ? "badge live" : "badge";
+    }
+    $("val_hf8_udp_intensity_pct").textContent = $("hf8_udp_intensity_pct").value + "%";
   }
 
   function collectIntoDoc() {
@@ -579,19 +746,32 @@
     m.steer_linearity_tenths = Number($("steer_linearity_tenths").value);
     m.steer_invert = $("steer_invert").checked;
     m.throttle_deadzone_pct = Number($("throttle_deadzone_pct").value);
+    m.throttle_linearity_pct = Number($("throttle_linearity_pct").value);
     m.throttle_invert = $("throttle_invert").checked;
     m.brake_deadzone_pct = Number($("brake_deadzone_pct").value);
+    m.brake_linearity_pct = Number($("brake_linearity_pct").value);
     m.brake_invert = $("brake_invert").checked;
     m.clutch_deadzone_pct = Number($("clutch_deadzone_pct").value);
+    m.clutch_linearity_pct = Number($("clutch_linearity_pct").value);
     m.clutch_invert = $("clutch_invert").checked;
     m.handbrake_deadzone_pct = Number($("handbrake_deadzone_pct").value);
     m.handbrake_invert = $("handbrake_invert").checked;
     m.ffb_enabled = $("ffb_enabled").checked;
     m.ffb_strength_pct = Number($("ffb_strength_pct").value);
     m.ffb_centering_pct = Number($("ffb_centering_pct").value);
+    m.ffb_center_boost_pct = Number($("ffb_center_boost_pct").value);
     m.ffb_rumble_pct = Number($("ffb_rumble_pct").value);
     m.ffb_impact_pct = Number($("ffb_impact_pct").value);
+    m.ffb_engine_pct = Number($("ffb_engine_pct").value);
+    m.ffb_rpm_vib_pct = Number($("ffb_rpm_vib_pct").value);
+    m.ffb_shift_enabled = $("ffb_shift_enabled").checked;
+    m.ffb_shift_pct = Number($("ffb_shift_pct").value);
     m.ffb_invert = $("ffb_invert").checked;
+    m.nitro_strength_pct = Number($("nitro_strength_pct").value);
+    m.hf8_udp_enabled = $("hf8_udp_enabled").checked;
+    m.hf8_udp_ip = ($("hf8_udp_ip").value || "127.0.0.1").trim();
+    m.hf8_udp_port = Number($("hf8_udp_port").value) || 5300;
+    m.hf8_udp_intensity_pct = Number($("hf8_udp_intensity_pct").value);
     // Never write empty placeholder strings for unset axis/button bindings into TOML
     // so editing Launcher tuning sliders never shadows in-game `store.txt` bindings.
     BIND_ROWS.forEach((r) => {
@@ -630,9 +810,12 @@
   [
     "enabled", "brake_to_reverse", "combined_pedals", "mt_direct_bridge", "mt_shift_preset",
     "steer_lock_deg", "steer_sens_pct", "steer_deadzone_pct", "steer_linearity_tenths", "steer_invert",
-    "throttle_deadzone_pct", "throttle_invert", "brake_deadzone_pct", "brake_invert",
-    "clutch_deadzone_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert",
-    "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_invert"
+    "throttle_deadzone_pct", "throttle_linearity_pct", "throttle_invert",
+    "brake_deadzone_pct", "brake_linearity_pct", "brake_invert",
+    "clutch_deadzone_pct", "clutch_linearity_pct", "clutch_invert", "handbrake_deadzone_pct", "handbrake_invert",
+    "ffb_enabled", "ffb_strength_pct", "ffb_centering_pct", "ffb_center_boost_pct", "ffb_rumble_pct", "ffb_impact_pct", "ffb_engine_pct", "ffb_rpm_vib_pct", "ffb_shift_enabled", "ffb_shift_pct", "ffb_invert",
+    "nitro_strength_pct",
+    "hf8_udp_enabled", "hf8_udp_ip", "hf8_udp_port", "hf8_udp_intensity_pct"
   ].forEach((id) => {
     const el = $(id);
     if (!el) return;

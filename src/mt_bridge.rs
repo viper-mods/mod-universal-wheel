@@ -25,13 +25,28 @@ use crate::mapping::{ButtonRole, DrivingOutputs};
 pub const MT_MODULE: &str = "viper-manual-transmission";
 
 /// Microswitch settling delay (ms) before reporting Neutral (`set_gear(0)`) after leaving an
-/// H-pattern gate (prevents switch chatter flicker while shifting `1 -> N -> 2`).
-pub const H_NEUTRAL_DEBOUNCE_MS: u64 = 25;
-/// Analog clutch pedal threshold matching MT's `EXT_CLUTCH_SHIFT_THRESHOLD` (for synchromesh retry).
-pub const CLUTCH_SHIFT_RETRY_THRESHOLD: f32 = 0.55;
+/// H-pattern gate (prevents 4 ms switch bounce flicker while keeping `1 -> N -> 2` snappy).
+pub const H_NEUTRAL_DEBOUNCE_MS: u64 = 16;
+/// Analog clutch pedal threshold for synchromesh retry (slightly below MT's 0.55 bite threshold so
+/// fast clutch-in + shift passes start retrying immediately as the pedal crosses 45%+).
+pub const CLUTCH_SHIFT_RETRY_THRESHOLD: f32 = 0.45;
+/// Repeat cadence (ms) for level-triggered H-shifter synchromesh retry while the shifter sits in
+/// an unengaged gear gate and the clutch pedal is held past `CLUTCH_SHIFT_RETRY_THRESHOLD`.
+/// Guarantees that if MT rejected the initial `set_gear` (e.g. brief shift cooldown or clutch was
+/// still mid-travel), the gear engages automatically without needing to pump the clutch again!
+pub const H_RETRY_INTERVAL_MS: u64 = 40;
 /// Heartbeat resend interval (ms) while clutch pedal is held (> 0.0) so MT's 500 ms safety TTL
 /// never expires while holding the pedal steady at a stoplight.
-pub const CLUTCH_HEARTBEAT_MS: u64 = 150;
+pub const CLUTCH_HEARTBEAT_MS: u64 = 80;
+/// Release-rebound suppression window (ms) after the clutch pedal returns to rest (`<= 0.02`)
+/// following a press (`>= CLUTCH_RELEASE_ARM_THRESHOLD`). Absorbs mechanical spring/end-stop
+/// rebounds (15-50 ms, e.g. Fanatec ClubSport degressive cam clutch amplified by low linearity).
+pub const CLUTCH_RELEASE_DEBOUNCE_MS: u64 = 65;
+/// Minimum clutch depression before releasing arms the release-rebound lockout.
+pub const CLUTCH_RELEASE_ARM_THRESHOLD: f32 = 0.25;
+/// Re-engagement threshold inside the release-rebound window: rebounds below this are clamped
+/// to `0.0`, while spikes at/above this require 2 consecutive ticks to confirm a deliberate press.
+pub const CLUTCH_REENGAGE_CONFIRM_THRESHOLD: f32 = 0.45;
 /// Probe cadence (ms) when checking whether `viper-manual-transmission` is running.
 const PROBE_INTERVAL_MS: u64 = 1_500;
 
@@ -83,11 +98,17 @@ pub struct MtBridgeState {
     pub last_h_gate: Option<i8>,
     pub neutral_pending_since_ms: u64,
     pub h_gate_engaged: bool,
+    pub last_h_send_ms: u64,
     pub prev_clutch_above_shift: bool,
     pub last_sent_clutch: f32,
     pub last_clutch_send_ms: u64,
+    pub clutch_armed_for_release: bool,
+    pub clutch_released_at_ms: u64,
+    pub clutch_reengage_streak: u8,
     pub logged_connect: bool,
     pub shift_log_count: u8,
+    /// Last gear confirmed by Manual Transmission (`-1` = R, `0` = N, `1..=8` = forward).
+    pub confirmed_gear: Option<i8>,
 }
 
 impl Default for MtBridgeState {
@@ -106,11 +127,16 @@ impl MtBridgeState {
             last_h_gate: None,
             neutral_pending_since_ms: 0,
             h_gate_engaged: true,
+            last_h_send_ms: 0,
             prev_clutch_above_shift: false,
             last_sent_clutch: 0.0,
             last_clutch_send_ms: 0,
+            clutch_armed_for_release: false,
+            clutch_released_at_ms: 0,
+            clutch_reengage_streak: 0,
             logged_connect: false,
             shift_log_count: 0,
+            confirmed_gear: None,
         }
     }
 
@@ -185,16 +211,33 @@ impl MtBridgeState {
             self.last_h_gate = None;
             self.neutral_pending_since_ms = 0;
             self.h_gate_engaged = true;
+            self.last_h_send_ms = 0;
             self.prev_clutch_above_shift = false;
+            self.clutch_armed_for_release = false;
+            self.clutch_released_at_ms = 0;
+            self.clutch_reengage_streak = 0;
+            self.confirmed_gear = None;
             return actions;
         }
 
-        // 1. Analog clutch pedal FIRST so any shift in this tick sees the fresh pedal position.
-        let clutch_val = if has_clutch_bind {
+        // 1. Compute analog clutch pedal first (we'll guarantee `SetClutch` is always emitted
+        //    before any shift/gear action on this tick so MT never sees a stale clutch value).
+        //    Apply release-rebound hysteresis so mechanical spring/end-stop bounces right after
+        //    releasing the clutch pedal never re-input a brief clutch blip into Manual Transmission.
+        let raw_clutch = if has_clutch_bind {
             out.clutch.unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let clutch_val = if has_clutch_bind {
+            self.filter_clutch_release(now_ms, raw_clutch)
+        } else {
+            self.clutch_armed_for_release = false;
+            self.clutch_released_at_ms = 0;
+            self.clutch_reengage_streak = 0;
+            0.0
+        };
+        let mut clutch_emitted = false;
         if has_clutch_bind {
             let delta = (clutch_val - self.last_sent_clutch).abs();
             let returned_to_zero = clutch_val == 0.0 && self.last_sent_clutch > 0.0;
@@ -204,11 +247,13 @@ impl MtBridgeState {
                 self.last_sent_clutch = clutch_val;
                 self.last_clutch_send_ms = now_ms;
                 actions.push(MtAction::SetClutch(clutch_val));
+                clutch_emitted = true;
             }
         } else if self.last_sent_clutch > 0.0 {
             self.last_sent_clutch = 0.0;
             self.last_clutch_send_ms = now_ms;
             actions.push(MtAction::SetClutch(0.0));
+            clutch_emitted = true;
         }
 
         let clutch_above_shift = clutch_val >= CLUTCH_SHIFT_RETRY_THRESHOLD;
@@ -216,6 +261,7 @@ impl MtBridgeState {
         self.prev_clutch_above_shift = clutch_above_shift;
 
         // 2. H-pattern shifter gate state machine (only when at least one H-shifter gate is bound).
+        let mut shift_emitted = false;
         let cur_h_gate = if has_h_shifter_bind { out.active_h_gear() } else { None };
         if !self.was_driving {
             self.was_driving = true;
@@ -226,13 +272,16 @@ impl MtBridgeState {
             self.last_h_gate = cur_h_gate;
             self.neutral_pending_since_ms = 0;
             self.h_gate_engaged = cur_h_gate.is_none();
+            self.last_h_send_ms = 0;
         } else if has_h_shifter_bind {
             match (self.last_h_gate, cur_h_gate) {
                 (prev, Some(g)) if prev != Some(g) => {
                     self.neutral_pending_since_ms = 0;
                     self.last_h_gate = Some(g);
                     self.h_gate_engaged = false;
+                    self.last_h_send_ms = now_ms;
                     actions.push(MtAction::SetGear(g));
+                    shift_emitted = true;
                 }
                 (Some(_), None) => {
                     if self.neutral_pending_since_ms == 0 {
@@ -241,15 +290,25 @@ impl MtBridgeState {
                         self.neutral_pending_since_ms = 0;
                         self.last_h_gate = None;
                         self.h_gate_engaged = true;
+                        self.last_h_send_ms = now_ms;
                         actions.push(MtAction::SetGear(0));
+                        shift_emitted = true;
                     }
                 }
                 (Some(g), Some(cur)) if cur == g => {
                     self.neutral_pending_since_ms = 0;
-                    // Synchromesh retry: stick was pushed into gate slightly before clutch crossed
-                    // bite point; engage immediately the instant the clutch pedal goes down!
-                    if !self.h_gate_engaged && clutch_just_crossed_shift {
+                    // Level-triggered synchromesh retry: if MT rejected the initial `set_gear(g)`
+                    // (e.g. stick entered gate before clutch crossed bite point, or MT was in a
+                    // brief post-Neutral shift cooldown while clutch was already floored), retry
+                    // immediately when clutch crosses threshold AND every `H_RETRY_INTERVAL_MS`
+                    // while the clutch remains pressed until MT confirms the gear is engaged!
+                    let retry_due = clutch_just_crossed_shift
+                        || (clutch_above_shift
+                            && now_ms.saturating_sub(self.last_h_send_ms) >= H_RETRY_INTERVAL_MS);
+                    if !self.h_gate_engaged && retry_due {
+                        self.last_h_send_ms = now_ms;
                         actions.push(MtAction::SetGear(g));
+                        shift_emitted = true;
                     }
                 }
                 (None, None) => {
@@ -264,8 +323,18 @@ impl MtBridgeState {
         let dn = (btn_edges & (1u32 << (ButtonRole::ShiftDown as u32))) != 0;
         if up && !dn {
             actions.push(MtAction::ShiftUp);
+            shift_emitted = true;
         } else if dn && !up {
             actions.push(MtAction::ShiftDown);
+            shift_emitted = true;
+        }
+
+        // Guarantee fresh `SetClutch` precedes any shift/gear action on this tick so MT never
+        // evaluates a shift against an expired or slightly stale clutch sample.
+        if shift_emitted && has_clutch_bind && !clutch_emitted && clutch_val > 0.0 {
+            self.last_sent_clutch = clutch_val;
+            self.last_clutch_send_ms = now_ms;
+            actions.insert(0, MtAction::SetClutch(clutch_val));
         }
 
         // 4. Mode / Range / Splitter toggle buttons.
@@ -280,6 +349,47 @@ impl MtBridgeState {
         }
 
         actions
+    }
+
+    /// Pure release-rebound filter for the analog clutch pedal.
+    ///
+    /// After the pedal has been depressed (`>= CLUTCH_RELEASE_ARM_THRESHOLD`) and returns to rest
+    /// (`<= 0.02`), suppresses mechanical end-stop rebounds (`< CLUTCH_REENGAGE_CONFIRM_THRESHOLD`)
+    /// for `CLUTCH_RELEASE_DEBOUNCE_MS` (65 ms) and requires 2 consecutive ticks for any large
+    /// spike (`>= 0.45`) during that window — blocking 1-frame release glitches 100% while still
+    /// allowing deliberate rapid double-clutch presses.
+    pub fn filter_clutch_release(&mut self, now_ms: u64, raw: f32) -> f32 {
+        let v = if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 };
+        if self.clutch_released_at_ms != 0 {
+            let elapsed = now_ms.saturating_sub(self.clutch_released_at_ms);
+            if elapsed < CLUTCH_RELEASE_DEBOUNCE_MS {
+                if v >= CLUTCH_REENGAGE_CONFIRM_THRESHOLD {
+                    self.clutch_reengage_streak = self.clutch_reengage_streak.saturating_add(1);
+                    if self.clutch_reengage_streak >= 2 {
+                        self.clutch_released_at_ms = 0;
+                        self.clutch_reengage_streak = 0;
+                        self.clutch_armed_for_release = true;
+                        return v;
+                    }
+                    return 0.0;
+                }
+                self.clutch_reengage_streak = 0;
+                return 0.0;
+            }
+            self.clutch_released_at_ms = 0;
+            self.clutch_reengage_streak = 0;
+        }
+        if v >= CLUTCH_RELEASE_ARM_THRESHOLD {
+            self.clutch_armed_for_release = true;
+            v
+        } else if v <= 0.02 && self.clutch_armed_for_release {
+            self.clutch_armed_for_release = false;
+            self.clutch_released_at_ms = now_ms.max(1);
+            self.clutch_reengage_streak = 0;
+            0.0
+        } else {
+            v
+        }
     }
 
     /// Executes one full live bridge tick against `viper-manual-transmission`.
@@ -324,12 +434,15 @@ impl MtBridgeState {
                 }
                 MtAction::ShiftUp => match g.call_export(MT_MODULE, "shift_up", &Args::new()) {
                     Ok(res) => {
+                        let actual = res.int(0).unwrap_or(0) as i8;
+                        let ok = res.bool(1).unwrap_or(false);
+                        if ok {
+                            self.confirmed_gear = Some(actual);
+                        }
                         if self.shift_log_count < 12 {
                             self.shift_log_count += 1;
                             viper::log!(
-                                "universal-wheel: mt bridge shift_up -> gear={} ok={}",
-                                res.int(0).unwrap_or(0),
-                                res.bool(1).unwrap_or(false)
+                                "universal-wheel: mt bridge shift_up -> gear={actual} ok={ok}"
                             );
                         }
                     }
@@ -340,12 +453,15 @@ impl MtBridgeState {
                 },
                 MtAction::ShiftDown => match g.call_export(MT_MODULE, "shift_down", &Args::new()) {
                     Ok(res) => {
+                        let actual = res.int(0).unwrap_or(0) as i8;
+                        let ok = res.bool(1).unwrap_or(false);
+                        if ok {
+                            self.confirmed_gear = Some(actual);
+                        }
                         if self.shift_log_count < 12 {
                             self.shift_log_count += 1;
                             viper::log!(
-                                "universal-wheel: mt bridge shift_down -> gear={} ok={}",
-                                res.int(0).unwrap_or(0),
-                                res.bool(1).unwrap_or(false)
+                                "universal-wheel: mt bridge shift_down -> gear={actual} ok={ok}"
                             );
                         }
                     }
@@ -360,6 +476,7 @@ impl MtBridgeState {
                         let ok = res.bool(1).unwrap_or(false);
                         if ok || actual == gear {
                             self.h_gate_engaged = true;
+                            self.confirmed_gear = Some(actual);
                         }
                         if self.shift_log_count < 12 {
                             self.shift_log_count += 1;
@@ -409,7 +526,7 @@ mod tests {
     use super::*;
 
     fn out_with(clutch: Option<f32>, buttons: u32) -> DrivingOutputs {
-        DrivingOutputs { steer: None, throttle: None, brake: None, clutch, handbrake: None, buttons }
+        DrivingOutputs { steer: None, steer_physical: None, throttle: None, brake: None, clutch, handbrake: None, buttons }
     }
 
     #[test]
@@ -419,10 +536,10 @@ mod tests {
         let acts = st.plan_step(1000, true, true, false, &out, 1 << (ButtonRole::ShiftUp as u32));
         assert_eq!(acts, alloc::vec![MtAction::SetClutch(0.82), MtAction::ShiftUp]);
 
-        // Steady clutch sends heartbeat after 150ms, no duplicate shift without rising edge.
+        // Steady clutch sends heartbeat after 80ms, no duplicate shift without rising edge.
         let acts2 = st.plan_step(1050, true, true, false, &out, 0);
         assert!(acts2.is_empty());
-        let acts3 = st.plan_step(1160, true, true, false, &out, 0);
+        let acts3 = st.plan_step(1090, true, true, false, &out, 0);
         assert_eq!(acts3, alloc::vec![MtAction::SetClutch(0.82)]);
 
         // Exiting driving sends SetClutch(0.0) once and resets cleanly.
@@ -452,24 +569,66 @@ mod tests {
         );
         st.h_gate_engaged = true; // simulated MT ok=true
 
-        // Pull stick out of 1st toward 2nd: brief 15 ms Neutral gap does NOT flicker Neutral,
-        // direct entry into 2nd immediately emits SetGear(2)!
+        // Pull stick out of 1st toward 2nd: brief 10 ms Neutral gap does NOT flicker Neutral,
+        // direct entry into 2nd immediately refreshes SetClutch + emits SetGear(2)!
         let mid_neutral = out_with(Some(0.75), 0);
         assert!(st.plan_step(1100, true, true, true, &mid_neutral, 0).is_empty());
         let g2 = out_with(Some(0.75), 1 << (ButtonRole::Gear2 as u32));
-        assert_eq!(st.plan_step(1115, true, true, true, &g2, 0), alloc::vec![MtAction::SetGear(2)]);
+        assert_eq!(
+            st.plan_step(1110, true, true, true, &g2, 0),
+            alloc::vec![MtAction::SetClutch(0.75), MtAction::SetGear(2)]
+        );
         st.h_gate_engaged = true;
 
-        // Pull stick to Neutral and leave it there >= 25 ms -> emits SetGear(0) (plus 150ms clutch heartbeat at t=1230)!
-        assert!(st.plan_step(1200, true, true, true, &mid_neutral, 0).is_empty());
+        // Pull stick to Neutral: at t=1200 (90 ms after last clutch send) clutch heartbeat fires
+        // without flickering Neutral yet; leaving it in Neutral >= 16 ms (t=1220) emits SetGear(0)!
         assert_eq!(
-            st.plan_step(1230, true, true, true, &mid_neutral, 0),
+            st.plan_step(1200, true, true, true, &mid_neutral, 0),
+            alloc::vec![MtAction::SetClutch(0.75)]
+        );
+        assert_eq!(
+            st.plan_step(1220, true, true, true, &mid_neutral, 0),
             alloc::vec![MtAction::SetClutch(0.75), MtAction::SetGear(0)]
         );
 
-        // While H-shifter sits in Neutral, wheel paddles still work normally!
+        // While H-shifter sits in Neutral, wheel paddles still work normally (with fresh clutch)!
         let pad_up = 1u32 << (ButtonRole::ShiftUp as u32);
-        assert_eq!(st.plan_step(1260, true, true, true, &mid_neutral, pad_up), alloc::vec![MtAction::ShiftUp]);
+        assert_eq!(
+            st.plan_step(1260, true, true, true, &mid_neutral, pad_up),
+            alloc::vec![MtAction::SetClutch(0.75), MtAction::ShiftUp]
+        );
+    }
+
+    #[test]
+    fn clutch_held_during_mt_cooldown_auto_retries_until_gear_engages() {
+        let mut st = MtBridgeState::new();
+        let neutral_clutch = out_with(Some(0.95), 0);
+        // Enter car with clutch already pressed in Neutral.
+        assert_eq!(
+            st.plan_step(1000, true, true, true, &neutral_clutch, 0),
+            alloc::vec![MtAction::SetClutch(0.95)]
+        );
+
+        // Slot into 3rd while clutch is ALREADY floored (> 0.45): initial SetGear(3) fires.
+        let g3 = out_with(Some(0.95), 1 << (ButtonRole::Gear3 as u32));
+        assert_eq!(
+            st.plan_step(1020, true, true, true, &g3, 0),
+            alloc::vec![MtAction::SetClutch(0.95), MtAction::SetGear(3)]
+        );
+        // Simulate MT rejecting the first attempt due to brief shift cooldown (`h_gate_engaged` stays false).
+        assert!(!st.h_gate_engaged);
+
+        // 20 ms later: still within 40 ms retry interval -> no spam.
+        assert!(st.plan_step(1040, true, true, true, &g3, 0).is_empty());
+
+        // 40 ms after initial attempt: clutch is STILL held steady at 0.95 -> automatically retries
+        // SetGear(3) (with fresh SetClutch) without forcing the driver to pump the clutch!
+        assert_eq!(
+            st.plan_step(1060, true, true, true, &g3, 0),
+            alloc::vec![MtAction::SetClutch(0.95), MtAction::SetGear(3)]
+        );
+        st.h_gate_engaged = true; // MT confirms gear=3 ok=true
+        assert!(st.plan_step(1100, true, true, true, &g3, 0).is_empty());
     }
 
     #[test]
@@ -544,5 +703,33 @@ mod tests {
 
         let o_dn = mapping::compute(&cfg, &dev(alloc::vec![13]));
         assert_eq!(st.plan_step(1170, true, false, true, &o_dn, o_dn.buttons), alloc::vec![MtAction::ShiftDown]);
+    }
+
+    #[test]
+    fn clutch_release_suppresses_single_frame_spike_and_mechanical_rebound() {
+        let mut st = MtBridgeState::new();
+        let cl = |v: f32| DrivingOutputs { clutch: Some(v), ..DrivingOutputs::default() };
+
+        // Floor clutch to shift -> emits SetClutch(1.0).
+        assert_eq!(st.plan_step(1000, true, true, false, &cl(1.0), 0), alloc::vec![MtAction::SetClutch(1.0)]);
+        // Release pedal to 0.0 -> emits SetClutch(0.0) and arms 65 ms release-rebound lockout.
+        assert_eq!(st.plan_step(1050, true, true, false, &cl(0.0), 0), alloc::vec![MtAction::SetClutch(0.0)]);
+
+        // 16 ms later: massive 1-frame 0.85 release spike -> 100% blocked!
+        assert!(st.plan_step(1066, true, true, false, &cl(0.85), 0).is_empty());
+        assert!(st.plan_step(1082, true, true, false, &cl(0.0), 0).is_empty());
+
+        // Multi-tick mechanical spring-stop rebound (0.28 -> 0.22 -> 0.14) within 65 ms -> blocked!
+        assert!(st.plan_step(1090, true, true, false, &cl(0.28), 0).is_empty());
+        assert!(st.plan_step(1100, true, true, false, &cl(0.22), 0).is_empty());
+        assert!(st.plan_step(1110, true, true, false, &cl(0.14), 0).is_empty());
+
+        // After 65 ms window expires (1050 + 65 = 1115 ms), normal press engages immediately!
+        assert_eq!(st.plan_step(1120, true, true, false, &cl(0.60), 0), alloc::vec![MtAction::SetClutch(0.60)]);
+
+        // Release again, then perform a genuine deliberate rapid double-clutch (2 consecutive ticks >= 0.45):
+        assert_eq!(st.plan_step(1200, true, true, false, &cl(0.0), 0), alloc::vec![MtAction::SetClutch(0.0)]);
+        assert!(st.plan_step(1216, true, true, false, &cl(0.65), 0).is_empty()); // tick 1 held pending
+        assert_eq!(st.plan_step(1232, true, true, false, &cl(0.80), 0), alloc::vec![MtAction::SetClutch(0.80)]); // tick 2 confirmed!
     }
 }

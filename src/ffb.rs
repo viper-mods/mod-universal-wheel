@@ -292,7 +292,8 @@ impl FfbEngine {
             let pitch_jerk = d_pitch.abs();
 
             // Suspension / curb / off-road bump activity (ignoring tiny noise & standstill).
-            if speed > 1.2 {
+            // Allow hard landing compression (`dv_v > 1.2`) to excite rumble even on a bounce tick.
+            if speed > 1.2 || dv_v > 1.2 {
                 let bump_energy = ((vert_dv - 0.25).max(0.0) * 0.65
                     + (roll_jerk - 0.012).max(0.0) * 6.0
                     + (vert.abs() - 0.55).max(0.0) * 0.14)
@@ -300,16 +301,24 @@ impl FfbEngine {
                 self.rumble_env = self.rumble_env.max(bump_energy);
             }
 
-            // 1. Collision / Crash Impulse (directional 60-140 ms decaying wheel kick).
+            // 1. Collision / Crash & Hard Landing Impulse (directional 60-140 ms decaying wheel kick).
             //    Combines sudden horizontal/vertical velocity deltas with RAGE's
             //    `HAS_ENTITY_COLLIDED_WITH_ANYTHING` flag (never false-triggers on standstill).
-            let dv_impact = if horiz_dv > 1.6 {
+            let horiz_impact = if horiz_dv > 1.6 {
                 ((horiz_dv - 1.35) / 7.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            // Upward vertical delta-V (`dv_v > 1.6 m/s`) catches jump/drop landings cleanly even
+            // if the vehicle rebounds momentarily (`airborne` still true on that tick).
+            let landing_impact = if dv_v > 1.6 && (speed > 1.0 || dv_v > 2.2) {
+                ((dv_v - 1.35) / 5.5).clamp(0.0, 0.95)
             } else if vert_dv > 3.0 {
                 ((vert_dv - 2.8) / 8.5).clamp(0.0, 0.90)
             } else {
                 0.0
             };
+            let dv_impact = horiz_impact.max(landing_impact);
             let contact_impact = if telem.collided
                 && (horiz_dv > 1.2 || (speed > 1.2 && (horiz_dv > 0.70 || vert_dv > 0.55 || speed > 3.0)))
             {
@@ -448,6 +457,9 @@ impl FfbEngine {
         let damper = (-self.wheel_vel * damp_k * (0.4 + 0.6 * center_gain)).clamp(-damp_lim, damp_lim);
 
         // 4. Road Surface / Off-Road / Curb Rumble.
+        //    Includes subtle loaded-tire scrub texture under cornering load so road grain stays
+        //    tactile even while holding steady self-aligning torque in a turn.
+        let base_steering_torque = (centering + counter_steer).abs();
         self.rumble_env *= exp_neg_f32(dt * 6.5);
         let rumble = if speed > 1.0 && !telem.airborne && rumble_gain > 0.0 {
             let freq_hz = if telem.is_boat {
@@ -461,8 +473,13 @@ impl FfbEngine {
             }
             let wave = sin_f32(self.rumble_phase) * 0.68 + sin_f32(self.rumble_phase * 2.31) * 0.32;
             let spd_tex = (speed / 25.0).clamp(0.0, 1.0) * 0.045;
+            let load_tex = if telem.is_boat {
+                0.0
+            } else {
+                base_steering_torque.min(0.8) * (speed / 20.0).clamp(0.0, 1.0) * 0.045
+            };
             let bump_tex = self.rumble_env * 0.34;
-            let amp = (spd_tex + bump_tex).min(0.40) * rumble_gain;
+            let amp = (spd_tex + load_tex + bump_tex).min(0.42) * rumble_gain;
             wave * amp
         } else {
             0.0
@@ -511,7 +528,6 @@ impl FfbEngine {
         //    never fights self-aligning centering or drift counter-steer.
         let engine_gain = (cfg.engine_pct as f32 / 100.0).clamp(0.0, 1.0);
         let rpm_n = if telem.rpm_norm.is_finite() { telem.rpm_norm.clamp(0.0, 1.0) } else { 0.0 };
-        let base_steering_torque = (centering + counter_steer).abs();
         let engine_ffb = if engine_gain > 0.0 && telem.engine_running && rpm_n > 0.01 {
             let rpm_span = ((rpm_n - 0.10) / 0.90).clamp(0.0, 1.0);
             let freq_hz = 15.0 + rpm_span * 37.0; // ~15 Hz idle -> ~52 Hz redline
@@ -569,12 +585,28 @@ impl FfbEngine {
             0.0
         };
 
-        // Smooth base torque gently (keeps DD feel silky) while keeping impacts, rumble, shift & engine crisp.
+        // Sim-racing headroom-preserving FFB mixer:
+        // 1. Smooth steady-state base steering torque (`centering + counter_steer + damper`), then
+        //    soft-knee compress it into `[-0.62, +0.62]` (100% linear below 0.36). This guarantees
+        //    at least 38% unclipped motor headroom even at full lock, high speed, drift, and 200%
+        //    Center Boost so road texture, curbs, landings, and crashes NEVER get clipped flat.
+        // 2. Momentarily yield steady base torque (up to 45%) when strong dynamic transients hit
+        //    (simulating real front-tire unload on curbs/landings/crashes and preventing DD
+        //    perceptual masking or same-direction saturation).
+        // 3. Apply a final soft-knee output limiter (`0.82..1.00`) before master scaling so even
+        //    extreme simultaneous full-lock + crash events retain crisp modulation.
         let base = centering + counter_steer + damper;
         let smooth_alpha = (dt * 35.0).clamp(0.12, 0.75);
         self.smoothed_force += (base - self.smoothed_force) * smooth_alpha;
 
-        let mut total = (self.smoothed_force + rumble + impact + engine_ffb + rpm_vib + shift_ffb) * master;
+        let base_limited = soft_knee_limit(self.smoothed_force, 0.36, 0.62);
+        let transient_priority = (impact.abs() + rumble.abs() * 0.65).clamp(0.0, 1.0);
+        let base_yield = 1.0 - (transient_priority * 0.45).clamp(0.0, 0.45);
+        let effective_base = base_limited * base_yield;
+
+        let dynamic_effects = rumble + impact + engine_ffb + rpm_vib + shift_ffb;
+        let mixed = effective_base + dynamic_effects;
+        let mut total = soft_knee_limit(mixed, 0.82, 1.0) * master;
         if !total.is_finite() {
             total = 0.0;
         }
@@ -614,6 +646,26 @@ fn soft_sat(x: f32) -> f32 {
         return 0.0;
     }
     x / sqrt_f32(1.0 + x * x)
+}
+
+/// C1-continuous odd soft-knee limiter: 1:1 linear for `|x| <= knee`, then smoothly compresses
+/// toward `±ceiling` without a brick-wall clip.
+fn soft_knee_limit(x: f32, knee: f32, ceiling: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= knee {
+        return x;
+    }
+    let span = (ceiling - knee).max(0.001);
+    let excess = (ax - knee) / span;
+    let compressed = knee + span * soft_sat(excess);
+    if x < 0.0 {
+        -compressed
+    } else {
+        compressed
+    }
 }
 
 fn sqrt_f32(x: f32) -> f32 {
@@ -2257,5 +2309,142 @@ mod tests {
         t2.shift_kind = SHIFT_UP;
         let s2 = eng.step(cfg, &t2, 0.0, 0.008).shift_ffb;
         assert!(s1 * s2 < 0.0, "consecutive shifts must alternate sign: s1={s1}, s2={s2}");
+    }
+
+    #[test]
+    fn road_curb_crash_and_landing_remain_unclipped_at_full_steering_lock() {
+        // Test both max-load settings (100% strength, 100% centering, 150% boost) AND raemile's
+        // exact MOZA R9 settings (str=80%, ctr=85%, boost=20%, rmb=90%, imp=125%).
+        let configs = [
+            FfbSettings {
+                enabled: true,
+                strength_pct: 100,
+                centering_pct: 100,
+                center_boost_pct: 150,
+                rumble_pct: 100,
+                impact_pct: 150,
+                engine_pct: 30,
+                rpm_vib_pct: 15,
+                shift_enabled: false,
+                shift_pct: 10,
+                invert: false,
+            },
+            FfbSettings {
+                enabled: true,
+                strength_pct: 80,
+                centering_pct: 85,
+                center_boost_pct: 20,
+                rumble_pct: 90,
+                impact_pct: 125,
+                engine_pct: 30,
+                rpm_vib_pct: 15,
+                shift_enabled: false,
+                shift_pct: 10,
+                invert: false,
+            },
+        ];
+
+        for cfg in configs {
+            // 1. Settle steady full-lock highway cornering with same-sign lateral load (worst case:
+            //    centering < 0 and counter_steer < 0 pushing hard toward negative rail).
+            let mut eng = FfbEngine::new();
+            let mut steady_cfg = cfg;
+            steady_cfg.rumble_pct = 0;
+            steady_cfg.impact_pct = 0;
+            steady_cfg.engine_pct = 0;
+            steady_cfg.rpm_vib_pct = 0;
+            let mut base_mag = 0;
+            for i in 1..=30 {
+                let t = road_telem(28.0, -5.0, i);
+                base_mag = eng.step(steady_cfg, &t, 1.0, 0.008).magnitude;
+            }
+            let max_expected_base = (DI_FFNOMINALMAX as f32 * 0.63 * (cfg.strength_pct as f32 / 100.0)) as i32;
+            assert!(
+                base_mag < -2000 && base_mag.abs() <= max_expected_base + 50,
+                "steady full-lock base torque must stay well-loaded yet leave >=38% headroom: base_mag={base_mag}, max={max_expected_base}"
+            );
+
+            // 2. Road texture & off-road bumps while turned at full lock must produce clear bipolar swing.
+            let mut eng_road = FfbEngine::new();
+            let mut road_cfg = cfg;
+            road_cfg.impact_pct = 0;
+            road_cfg.engine_pct = 0;
+            road_cfg.rpm_vib_pct = 0;
+            for i in 1..=30 {
+                eng_road.step(road_cfg, &road_telem(28.0, -5.0, i), 1.0, 0.008);
+            }
+            let mut min_m = i32::MAX;
+            let mut max_m = i32::MIN;
+            for i in 31..=70 {
+                let mut t = road_telem(28.0, -5.0, i);
+                if i % 4 == 0 {
+                    t.dv_vert = 0.85;
+                    t.d_roll = 0.025;
+                }
+                let m = eng_road.step(road_cfg, &t, 1.0, 0.008).magnitude;
+                min_m = min_m.min(m);
+                max_m = max_m.max(m);
+            }
+            let road_swing = max_m - min_m;
+            assert!(
+                road_swing >= 1800,
+                "road/bump rumble at full lock must stay crisply felt (swing >= 1800): min={min_m}, max={max_m}, swing={road_swing}"
+            );
+
+            // 3. Same-direction curb hit at full lock (impact < 0 on top of base < 0) must punch
+            //    clearly beyond base_mag without flat-clipping.
+            let mut eng_curb = FfbEngine::new();
+            let mut curb_cfg = cfg;
+            curb_cfg.rumble_pct = 0;
+            curb_cfg.engine_pct = 0;
+            curb_cfg.rpm_vib_pct = 0;
+            for i in 1..=30 {
+                eng_curb.step(curb_cfg, &road_telem(28.0, -5.0, i), 1.0, 0.008);
+            }
+            let mut curb = road_telem(28.0, -5.0, 31);
+            curb.dv_vert = 1.4;
+            curb.d_roll = -0.04; // negative curb sign -> same direction as base_mag!
+            let curb_out = eng_curb.step(curb_cfg, &curb, 1.0, 0.008);
+            let curb_delta = (curb_out.magnitude - base_mag).abs();
+            assert!(
+                curb_delta >= 1200,
+                "same-direction curb at full lock must punch clearly (delta >= 1200): base={base_mag}, curb={}, delta={curb_delta}",
+                curb_out.magnitude
+            );
+
+            // 4. Same-direction crash at full lock must deliver a huge unmistakable jolt.
+            let mut eng_crash = FfbEngine::new();
+            for i in 1..=30 {
+                eng_crash.step(curb_cfg, &road_telem(28.0, -5.0, i), 1.0, 0.008);
+            }
+            let mut crash = road_telem(12.0, -5.0, 31);
+            crash.dv_fwd = -12.0;
+            crash.dv_lat = -4.0; // negative crash sign -> same direction as base_mag!
+            crash.collided = true;
+            let crash_out = eng_crash.step(curb_cfg, &crash, 1.0, 0.008);
+            let crash_delta = (crash_out.magnitude - base_mag).abs();
+            assert!(
+                crash_delta >= 2000 && crash_out.magnitude.abs() <= DI_FFNOMINALMAX,
+                "same-direction crash at full lock must punch hard (delta >= 2000): base={base_mag}, crash={}, delta={crash_delta}",
+                crash_out.magnitude
+            );
+
+            // 5. Jump landing while turned at full lock (even with rebound vertical speed) must punch cleanly.
+            let mut eng_land = FfbEngine::new();
+            for i in 1..=30 {
+                eng_land.step(curb_cfg, &road_telem(24.0, -4.0, i), 1.0, 0.008);
+            }
+            let mut land = road_telem(24.0, -4.0, 31);
+            land.dv_vert = 3.2; // upward delta-V on touchdown compression
+            land.d_roll = -0.02;
+            let land_out = eng_land.step(curb_cfg, &land, 1.0, 0.008);
+            let land_delta = (land_out.magnitude - base_mag).abs();
+            assert!(
+                land_delta >= 1000 && land_out.impact.abs() > 0.20,
+                "landing at full lock must punch cleanly (delta >= 1000): base={base_mag}, land={}, impact={}",
+                land_out.magnitude,
+                land_out.impact
+            );
+        }
     }
 }

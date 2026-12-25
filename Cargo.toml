@@ -1,7 +1,7 @@
 [package]
 name = "viper-universal-wheel"
 description = "Universal USB steering wheel, mixed-brand pedal, shifter and handbrake support (Moza, Fanatec, Logitech, Thrustmaster, Simagic, Heusinkveld and any HID/winmm rig) for GTA VI."
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
